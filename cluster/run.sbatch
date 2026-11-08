@@ -7,6 +7,7 @@ set -euo pipefail
 cd "$SLURM_SUBMIT_DIR"
 module load cuda/12.9.1-fasrc01 cudnn/9.10.2.21_cuda12-fasrc01 gcc/14.2.0-fasrc01
 export HF_ALLOW_CODE_EVAL=1 TOKENIZERS_PARALLELISM=false VLLM_WORKER_MULTIPROC_METHOD=spawn
+export PYTHONPATH="$SLURM_SUBMIT_DIR/src${PYTHONPATH:+:$PYTHONPATH}"  # this worktree's code, also with a venv shared by worktrees
 export UV_NO_CACHE=1  # uv run --no-sync needs no cache; a stale NFS flock on the shared uv cache can block it
 export VLLM_USE_FLASHINFER_SAMPLER=0 FLASHINFER_WORKSPACE_BASE=/scratch/$SLURM_JOB_ID  # no FlashInfer JIT into ~/.cache
 export TMPDIR=/scratch/$SLURM_JOB_ID/tmp TRITON_CACHE_DIR=/scratch/$SLURM_JOB_ID/triton && mkdir -p "$TMPDIR" "$TRITON_CACHE_DIR"

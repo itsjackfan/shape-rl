@@ -67,6 +67,7 @@ scripts/tmp_<exp>/    one-off scripts; delete once results are documented (ask f
 - Code lives in git locally only. Every commit rsyncs the worktree to `fasrc:/n/holylabs/ydu_lab/Lab/jfan425/shape-rl/<branch>/` (`cluster/hooks/post-commit`, needs an open `ssh fasrc` ControlMaster; enable with `git config core.hooksPath cluster/hooks`). It writes `.gitinfo` (branch + commit), which gives `exp` on the cluster. Never edit code in these rsync mirrors. Exception: an agent running on the cluster works only in its own git clone (worktrees beside it, hook off) and pushes only when asked.
 - Once per synced worktree, and after dependency changes: `bash cluster/setup.sh` (uv sync with the `cluster` extra = vLLM + DeepSpeed; downloads `configs/model/*` weights). Jobs use `uv run --no-sync`.
   The venv goes on scratch, never under `$HOME`: `UV_PROJECT_ENVIRONMENT=$SCRATCHDIR/venvs/shape-rl-<branch>`
-  (`~/CLUSTER_GUIDE.md` section 6). Copy results that must survive the 90-day purge to `$PERSISTDIR` (holylabs).
+  (`~/CLUSTER_GUIDE.md` section 6). A venv shared by several worktrees has the package of one of them installed: on the
+  login node run the launcher with `PYTHONPATH=$PWD/src` (run.sbatch puts the worktree's `src` first in jobs). Copy results that must survive the 90-day purge to `$PERSISTDIR` (holylabs).
 - `.env` (cluster only, never committed; see `.env.example`): WandB/HF tokens, `SHAPE_RL_OUTPUT_ROOT` on netscratch (purged: copy keepers to holylabs), `HF_HOME` = the shared lab cache `/n/netscratch/ydu_lab/Lab/jfan425/hf_cache` (same as dec-mas).
 - Jobs set `train.use_vllm=true` / `eval.backend=vllm`. Full-param RL on 27B/35B needs several GPUs (~430GB with ZeRO-3); eval fits on 1.
