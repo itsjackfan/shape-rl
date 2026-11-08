@@ -34,3 +34,14 @@ Failed experiments: add an entry here on main with branch, code changes, and why
 - 2026-11-06 04:48 EST — c3: [agent] C3: k-means (64 clusters) on the best contrastive z, cluster-mean value; dataset cf-data/full, 3 seeds
 - 2026-11-06 06:01 EST — ssl-smoke: [agent] ssl launcher smoke on CPU (--gpus 0): b2, one seed, on the 9-chunk preliminary index of cf-data/full (pipeline check, not a result)
 - 2026-11-06 06:04 EST — ssl-smoke2: [agent] ssl launcher smoke on CPU (--gpus 0), rerun after the empty-test fix: b2, one seed, preliminary index of cf-data/full (pipeline check, not a result)
+
+## ssl-cluster (branch: ssl-cluster)
+Hypothesis 2 in RL: the k-means cluster value on the contrastive projection as the per-token baseline, against a learned critic and GRPO at equal training FLOPs (7.5e17 per arm, Qwen3.5-4B, 2 GPUs, one seed).
+- 2026-11-08 18:20 EST — c3-head: [agent] export the k-means estimator head (64 clusters on the counterfactual-pairs projection), seed 0
+- 2026-11-08 18:20 EST — c2-head: [agent] export the linear readout head on the same projection, seed 0
+- 2026-11-08 18:20 EST — b3-head: [agent] export the MLP critic head on raw states, seed 0
+- 2026-11-08 18:20 EST — base: [agent] base-model eval on the 6 benchmarks (FLOPs 0)
+- 2026-11-08 18:20 EST — grpo: [agent] standard GRPO, 8 rollouts per prompt, 7.5e17 training FLOPs
+- 2026-11-08 18:20 EST — hkmeans: [agent] k-means cluster value as the per-token baseline (proposal hypothesis 2), 7.5e17 training FLOPs
+- 2026-11-08 18:20 EST — hcritic: [agent] learned MLP critic refit online, 7.5e17 training FLOPs
+- 2026-11-08 18:20 EST — hvalue: [agent] linear readout on the same projection (readout ablation), 7.5e17 training FLOPs

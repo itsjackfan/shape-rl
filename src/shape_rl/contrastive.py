@@ -80,7 +80,7 @@ def loss_pairs(g, X_NSD, data, rng, E):
     """C2, counterfactual pairs: anchor h(s_t, a_t); positives = replacements a' with |dQ| <= delta, hard negatives = |dQ| > delta;
     anchors of rows from other prompts are extra negatives. Candidates are indexed [anchor b, row c, action j]."""
     dev = X_NSD.device
-    r = torch.as_tensor(rng.choice(data["pair_rows"], E.proj.batch, replace=False), device=dev)
+    r = torch.as_tensor(rng.choice(data["pair_rows"], E.proj.batch, replace=len(data["pair_rows"]) < E.proj.batch), device=dev)
     Bn, A = len(r), X_NSD.shape[1] - 1
     z_BAZ = g(X_NSD[r, 1:].flatten(0, 1)).view(Bn, A, -1)  # action 0 = a_t
     Q_BA, ok_BA, code = data["Q"][r], data["Qok"][r], data["code"][r]

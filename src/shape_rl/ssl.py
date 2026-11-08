@@ -20,7 +20,7 @@ from safetensors.torch import load_file
 from torch import nn
 
 from shape_rl import contrastive, paths
-from shape_rl.advantage import mlp
+from shape_rl.advantage import ClusterReadout, mlp
 from shape_rl.ssl_metrics import ceiling, ceiling_ci, metrics, rate
 from shape_rl.tracking import WandbLogger
 
@@ -57,6 +57,7 @@ def fit_head(x_tr, y_tr, w_tr, x_va, y_va, w_va, E, hidden):
     opt = torch.optim.AdamW(net.parameters(), lr=E.lr, weight_decay=E.weight_decay)
     loss = lambda x, y, w: (F.binary_cross_entropy_with_logits(net(x)[:, 0], y, reduction="none") * w).sum() / w.sum()
     best, state, bad = float("inf"), None, 0
+    start = {k: t.clone() for k, t in net.state_dict().items()}
     for _ in range(E.max_epochs):
         net.train()
         for b in torch.randperm(len(x_tr), device=DEV).split(E.batch):
@@ -70,13 +71,18 @@ def fit_head(x_tr, y_tr, w_tr, x_va, y_va, w_va, E, hidden):
             best, state, bad = v, {k: t.clone() for k, t in net.state_dict().items()}, 0
         elif (bad := bad + 1) >= E.patience:
             break
-    net.load_state_dict(state)
+    net.load_state_dict(state or start)
+    if state is None:  # no val gain (e.g. an empty val set): predict the train base rate
+        with torch.no_grad():
+            (net if hidden == 0 else net[-1]).weight.zero_()
     return net.eval()
 
 
 def kmeans(x, K, iters, seed):
+    """Lloyd's k-means from K random items (fewer if there are fewer items); an empty cluster keeps its center."""
     gen = torch.Generator(device="cpu").manual_seed(seed)
     c = x[torch.randperm(len(x), generator=gen)[:K].to(x.device)].clone()
+    K = len(c)
     for _ in range(iters):
         a = torch.cdist(x, c).argmin(1)
         c = torch.stack([x[a == k].mean(0) if (a == k).any() else c[k] for k in range(K)])
@@ -92,14 +98,17 @@ def batched(fn, X_NSD):
         return torch.cat([fn(x) for x in X_NSD.flatten(0, 1).split(65536)]).view(*X_NSD.shape[:2], -1)
 
 
-def kmeans_value(z_NSZ, y_NS, w_NS, tr, E, seed):
-    """C3: k-means on the train items' z, value = cluster mean success (one pseudo-count at the train mean)."""
+def kmeans_readout(z_NSZ, y_NS, w_NS, tr, E, seed):
+    """C3: k-means on the train items' z; a cluster's value = its weighted mean success (one pseudo-count at the train mean).
+    -> advantage.ClusterReadout, the readout that the RL estimator (HiddenKMeans) loads."""
     c = kmeans(z_NSZ[tr], E.clusters, E.kmeans_iters, seed)
-    a_tr = torch.cdist(z_NSZ[tr], c).argmin(1)
-    num = torch.zeros(E.clusters, device=DEV).index_add_(0, a_tr, y_NS[tr] * w_NS[tr])
-    den = torch.zeros(E.clusters, device=DEV).index_add_(0, a_tr, w_NS[tr])
-    prior = (y_NS[tr] * w_NS[tr]).sum() / w_NS[tr].sum()
-    return ((num + prior) / (den + 1))[batched(lambda x: torch.cdist(x, c).argmin(1), z_NSZ)[..., 0]]
+    ro = ClusterReadout(c.shape[1], len(c)).to(DEV)
+    ro.centers.copy_(c)
+    a_tr = ro.assign(z_NSZ[tr])
+    ro.num.index_add_(0, a_tr, y_NS[tr] * w_NS[tr])
+    ro.den.index_add_(0, a_tr, w_NS[tr])
+    ro.prior.copy_((y_NS[tr] * w_NS[tr]).sum() / w_NS[tr].sum())
+    return ro
 
 
 def head_spec(data, readout, g_net, E):
@@ -108,12 +117,13 @@ def head_spec(data, readout, g_net, E):
     if g_net is not None:
         sd.update({f"proj.{k}": v.cpu() for k, v in g_net.state_dict().items()})
     return {"D": data["X"].shape[-1], "proj": OmegaConf.to_container(E.proj) if g_net is not None else None,
-            "hidden": E.hidden if E.kind == "mlp" else 0, "state_dict": sd}
+            "hidden": E.hidden if E.kind == "mlp" else 0, "clusters": len(readout.centers) if E.kind == "kmeans" else 0,
+            "state_dict": sd}
 
 
 def estimate(data, E, seed):
     """-> (p_NS, RL head spec or None). B0 pass rate; B1 scalar features; B2/B3 linear/MLP head on h; C0-C2 contrastive
-    projection + linear readout; C3 k-means on the projection."""
+    projection + linear readout; C3 k-means on the projection (cluster-mean readout). B1 and B0 export no head."""
     torch.manual_seed(seed)
     if E.kind == "pass_rate":  # B0: GRPO's per-prompt baseline, the same value for every prefix of a prompt
         return np.repeat(data["idx"].pass_rate.values[:, None], data["X"].shape[1], 1), None
@@ -123,7 +133,8 @@ def estimate(data, E, seed):
         X = batched(lambda x: F.normalize(g_net(x), dim=-1), data["X"])
     y, w, tr, va = data["y"], data["w"], data["tr"], data["va"]
     if E.kind == "kmeans":
-        return kmeans_value(X, y, w, tr, E, seed).cpu().numpy(), None
+        ro = kmeans_readout(X, y, w, tr, E, seed)
+        return batched(ro.value, X)[..., 0].cpu().numpy(), head_spec(data, ro, g_net, E)
     net = fit_head(X[tr], y[tr], w[tr], X[va], y[va], w[va], E.head, E.hidden if E.kind == "mlp" else 0)
     p_NS = batched(lambda x: torch.sigmoid(net(x)[:, 0]), X)[..., 0].cpu().numpy()
     return p_NS, None if E.kind == "scalar" else head_spec(data, net, g_net, E)
