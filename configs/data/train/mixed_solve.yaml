@@ -1,0 +1,11 @@
+# @package data.train.mixed_solve
+# GSM8K + MATH train prompts that the base model solves sometimes but not always (0 < solve rate < 1 over the 8 samples
+# of the full counterfactual dataset's first stage, rescored at the training response cap). About 2,600 of 14,964 prompts.
+_target_: shape_rl.data.by_solve_rate
+rollouts: ${output_root}/cf-data/full
+cap: ${model.max_new_tokens}
+lo: 0.0
+hi: 1.0
+sources:
+  gsm8k: {_target_: shape_rl.data.gsm8k, split: train}
+  math: {_target_: shape_rl.data.math, split: train}

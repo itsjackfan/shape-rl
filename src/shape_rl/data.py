@@ -25,6 +25,26 @@ def math(split="train"):
     return ds.filter(lambda x: bool(x["answer"]))
 
 
+def by_solve_rate(sources: dict, rollouts: str, cap: int, lo: float = 0.0, hi: float = 1.0):
+    """The source prompts whose base-model solve rate r satisfies lo < r < hi (default: solved sometimes, not always).
+    r = mean RL reward of the stage-A samples of a rollout dataset (shape_rl.rollout, `<rollouts>/rollout/s*.prompts.parquet`)
+    under the response cap `cap`: a sample scores 1 if it is graded correct and has <= cap tokens (its stop token included),
+    so a sample that a larger rollout cap let finish counts as truncated, as in training. Prompts without samples are dropped."""
+    import glob
+
+    import numpy as np
+    import pandas as pd
+
+    from shape_rl.rollout import prompt_id
+
+    df = pd.concat([pd.read_parquet(f, columns=["prompt_id", "sample_ids", "sample_rewards"])
+                    for f in sorted(glob.glob(f"{rollouts}/rollout/s*.prompts.parquet"))])
+    rate = {p: np.mean([r == 1 and len(i) <= cap for i, r in zip(ids, rs)])
+            for p, ids, rs in zip(df.prompt_id, df.sample_ids, df.sample_rewards)}
+    keep = {p for p, r in rate.items() if lo < r < hi}
+    return datasets.concatenate_datasets(list(sources.values())).filter(lambda x: prompt_id(x["prompt"]) in keep)
+
+
 def load_train(train_cfg) -> datasets.Dataset:
     return datasets.concatenate_datasets([instantiate(c) for c in train_cfg.values()])
 
