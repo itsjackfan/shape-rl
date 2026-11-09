@@ -52,3 +52,4 @@ The ssl-cluster comparison on harder training problems: only the GSM8K + MATH tr
 - 2026-11-09 15:44 EST — hkmeans: [agent] k-means cluster value as the per-token baseline (proposal hypothesis 2), on mixed_solve, 7.5e17 training FLOPs
 - 2026-11-09 15:44 EST — hcritic: [agent] learned MLP critic refit online, on mixed_solve, 7.5e17 training FLOPs
 - 2026-11-09 15:44 EST — hvalue: [agent] linear readout on the same projection (readout ablation), on mixed_solve, 7.5e17 training FLOPs
+- 2026-11-09 17:31 EST — hkmeans-lam1: [agent] hkmeans with GAE factor 1 (objective.estimator.lam=1.0: A_t = r - V(s_t) at every token; one change against hkmeans; a secondary ablation, the primary test stays hkmeans against hcritic), on mixed_solve, 7.5e17 training FLOPs
