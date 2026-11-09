@@ -1,3 +1,6 @@
+import json
+from pathlib import Path
+
 import hydra
 from accelerate import PartialState
 from hydra.utils import instantiate
@@ -31,6 +34,10 @@ def run(cfg):
         paths.job_dir(out)
         OmegaConf.save(cfg, out / "config.yaml", resolve=True)
     state.wait_for_everyone()
+    ckpt = last_complete_checkpoint(out)  # non-None only after a requeue
+    if ckpt and cfg.budget.max_flops and json.loads((Path(ckpt) / "flops.json").read_text())["flops"] >= cfg.budget.max_flops:
+        print(f"[train] {ckpt} already reached budget.max_flops; nothing to train", flush=True)  # preempted after the last save
+        return None
 
     args = GRPOConfig(output_dir=str(out), run_name=f"{cfg.exp}/{cfg.ablation}", report_to="none", seed=cfg.seed, **grpo_kwargs(cfg))
     budget = OmegaConf.to_container(cfg.budget, resolve=True)
@@ -40,7 +47,7 @@ def run(cfg):
     logger = WandbLogger(cfg, out) if state.is_main_process else None
     if logger:
         trainer.add_callback(logger)
-    trainer.train(resume_from_checkpoint=last_complete_checkpoint(out))  # non-None only after a requeue
+    trainer.train(resume_from_checkpoint=ckpt)
     if logger:
         logger.finish()
     return trainer

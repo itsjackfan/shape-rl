@@ -45,3 +45,10 @@ Hypothesis 2 in RL: the k-means cluster value on the contrastive projection as t
 - 2026-11-08 18:20 EST — hkmeans: [agent] k-means cluster value as the per-token baseline (proposal hypothesis 2), 7.5e17 training FLOPs
 - 2026-11-08 18:20 EST — hcritic: [agent] learned MLP critic refit online, 7.5e17 training FLOPs
 - 2026-11-08 18:20 EST — hvalue: [agent] linear readout on the same projection (readout ablation), 7.5e17 training FLOPs
+
+## ssl-hard (branch: ssl-hard)
+The ssl-cluster comparison on harder training problems: only the GSM8K + MATH train prompts that the base model solves sometimes but not always (mixed_solve, 2,584 prompts, base solve rate 0.67). Same arms, heads, budget (7.5e17 training FLOPs, evals every 1.5e17), Qwen3.5-4B, 2 H200, one seed. Up to 10 passes over the data (10 seeded copies read in order, train.shuffle_dataset=false; a requeue resumes at the exact position), so that the FLOP budget ends each run; resume checkpoints every 10 steps (ssl-cluster: FLOP marks only).
+- 2026-11-09 15:44 EST — grpo: [agent] standard GRPO, 8 rollouts per prompt, on mixed_solve, 7.5e17 training FLOPs
+- 2026-11-09 15:44 EST — hkmeans: [agent] k-means cluster value as the per-token baseline (proposal hypothesis 2), on mixed_solve, 7.5e17 training FLOPs
+- 2026-11-09 15:44 EST — hcritic: [agent] learned MLP critic refit online, on mixed_solve, 7.5e17 training FLOPs
+- 2026-11-09 15:44 EST — hvalue: [agent] linear readout on the same projection (readout ablation), on mixed_solve, 7.5e17 training FLOPs

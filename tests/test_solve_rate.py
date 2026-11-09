@@ -42,3 +42,49 @@ def test_mixed_solve_config(cfg_factory, monkeypatch):
     monkeypatch.setattr(data, "gsm8k", lambda split: source(["q"]))
     monkeypatch.setattr(data, "math", lambda split: source(["r"]))
     assert len(data.load_train(c)) == 1
+
+
+def test_passes_are_ordered_permutations(cfg_factory, monkeypatch):
+    """passes = 3: the train set (after train.py's prompt-length filter) is 3 contiguous blocks, each a permutation of the
+    kept prompts, in different orders."""
+    from shape_rl import train
+
+    cfg = cfg_factory(overrides=["model=tiny", "data/train=[mixed_solve]", "data.train.mixed_solve.passes=3"])
+    qs = [f"q{i}" for i in range(8)]
+    stage_a(Path(cfg.data.train.mixed_solve.rollouts), {q: [(5, 1), (5, 0)] for q in qs} | {"easy": [(5, 1), (5, 1)]})
+    monkeypatch.setattr(data, "gsm8k", lambda split: source(qs[:4] + ["easy"]))
+    monkeypatch.setattr(data, "math", lambda split: source(qs[4:]))
+    names = [m[-1]["content"].split("\n")[0] for m in train.train_dataset(cfg)["prompt"]]
+    blocks = [names[i * 8:(i + 1) * 8] for i in range(3)]
+    assert len(names) == 24 and all(sorted(b) == qs for b in blocks) and len({tuple(b) for b in blocks}) == 3
+
+
+def test_requeue_after_budget_trains_nothing(cfg_factory, monkeypatch):
+    """A job preempted after its last checkpoint reached budget.max_flops returns before it builds the trainer; below the
+    budget it resumes as before."""
+    import json
+
+    from shape_rl import paths, train
+
+    cfg = cfg_factory(overrides=["model=tiny", "budget.max_flops=100", "train.bf16=false"])
+    ck = paths.run_dir(cfg) / "checkpoint-7"
+    ck.mkdir(parents=True)
+    (ck / "shape_state.pt").touch()
+    monkeypatch.setenv("SLURM_RESTART_COUNT", "1")
+
+    class Built(Exception):
+        pass
+
+    def build(*a, **k):
+        raise Built
+    monkeypatch.setattr(train, "ShapeTrainer", build)
+    monkeypatch.setattr(train, "train_dataset", lambda cfg: None)
+    for flops in (150.0, 100.0):  # over and exactly at the budget (FlopBudget stops at done >= max_flops)
+        (ck / "flops.json").write_text(json.dumps({"flops": flops}))
+        assert train.run(cfg) is None
+    (ck / "flops.json").write_text(json.dumps({"flops": 50.0}))
+    try:
+        train.run(cfg)
+        assert False, "expected the trainer to be built"
+    except Built:
+        pass

@@ -25,11 +25,14 @@ def math(split="train"):
     return ds.filter(lambda x: bool(x["answer"]))
 
 
-def by_solve_rate(sources: dict, rollouts: str, cap: int, lo: float = 0.0, hi: float = 1.0):
+def by_solve_rate(sources: dict, rollouts: str, cap: int, lo: float = 0.0, hi: float = 1.0, passes: int = 1, seed: int = 0):
     """The source prompts whose base-model solve rate r satisfies lo < r < hi (default: solved sometimes, not always).
     r = mean RL reward of the stage-A samples of a rollout dataset (shape_rl.rollout, `<rollouts>/rollout/s*.prompts.parquet`)
     under the response cap `cap`: a sample scores 1 if it is graded correct and has <= cap tokens (its stop token included),
-    so a sample that a larger rollout cap let finish counts as truncated, as in training. Prompts without samples are dropped."""
+    so a sample that a larger rollout cap let finish counts as truncated, as in training. Prompts without samples are dropped.
+    passes > 1: the kept set `passes` times, each copy in its own seeded order (seed + p), concatenated. Use it with
+    train.shuffle_dataset=false and one epoch: the trainer then reads the passes in order, and a requeue resumes at the exact
+    position (TRL's sampler starts its shuffle again from the seed after a resume, so later epochs would not)."""
     import glob
 
     import numpy as np
@@ -42,7 +45,8 @@ def by_solve_rate(sources: dict, rollouts: str, cap: int, lo: float = 0.0, hi: f
     rate = {p: np.mean([r == 1 and len(i) <= cap for i, r in zip(ids, rs)])
             for p, ids, rs in zip(df.prompt_id, df.sample_ids, df.sample_rewards)}
     keep = {p for p, r in rate.items() if lo < r < hi}
-    return datasets.concatenate_datasets(list(sources.values())).filter(lambda x: prompt_id(x["prompt"]) in keep)
+    ds = datasets.concatenate_datasets(list(sources.values())).filter(lambda x: prompt_id(x["prompt"]) in keep)
+    return ds if passes == 1 else datasets.concatenate_datasets([ds.shuffle(seed=seed + p) for p in range(passes)])
 
 
 def load_train(train_cfg) -> datasets.Dataset:
