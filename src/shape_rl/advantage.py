@@ -281,6 +281,13 @@ class HiddenValue(AdvantageEstimator):
         self.gen.set_state(state["gen"])
 
 
+def corr(x, y):
+    """Pearson correlation; NaN below 3 items or for a constant input."""
+    if len(x) < 3 or x.std() == 0 or y.std() == 0:
+        return float("nan")
+    return float(torch.corrcoef(torch.stack([x.float(), y.float()]))[0, 1])
+
+
 def all_reduce_sum_(*tensors):
     if torch.distributed.is_available() and torch.distributed.is_initialized():
         for t in tensors:
@@ -292,11 +299,31 @@ class HiddenKMeans(HiddenValue):
     contrastive projection; the advantage is HiddenValue's (GAE over V). Online, after each batch, the cluster counts decay
     by `decay` and add the batch's outcomes at K sampled states per row (weight 1/K each, so one rollout adds 1). At the
     first batch the offline counts are rescaled to the steady-state total of the decay (batch rollouts / (1 - decay)):
-    the offline values start with the weight of one memory window. The projection and the centers stay fixed."""
+    the offline values start with the weight of one memory window. The projection and the centers stay fixed.
+    Metrics per batch: clusters_hit, eff_clusters (exp entropy of the batch's cluster weights), cal_err (weighted mean
+    |V_c - batch success rate of c|, before the update), value_drift (count-weighted mean |V_c - offline V_c|),
+    v_outcome_corr (row-mean V vs reward), v_outcome_corr_within (the same within prompt groups), adv_std."""
 
     def __init__(self, init, decay=0.95, lam=1.0, combine="replace", omega=1.0, scale="group", tokens=64, seed=0):
         super().__init__(init=init, train="none", lam=lam, combine=combine, omega=omega, scale=scale, tokens=tokens, seed=seed)
         self.decay = decay
+        ro = self.head.readout
+        self.v0_C = ((ro.num + ro.prior) / (ro.den + 1)).clone()  # offline cluster values (a requeue rebuilds them from init)
+
+    def forward(self, rewards_N, G, local, obs):
+        A = super().forward(rewards_N, G, local, obs)
+        r, mask = rewards_N[local], obs["mask"].float()
+        ok = ~torch.isnan(r)
+        V_row = (obs["V"] * mask).sum(1) / mask.sum(1).clamp(min=1)
+        within = float("nan")
+        if local.start % G == 0 and len(r) % G == 0:  # whole groups on this process
+            full = ok.view(-1, G).all(1)
+            V_g, r_g = V_row.view(-1, G)[full], r.view(-1, G)[full]
+            within = corr((V_g - V_g.mean(1, keepdim=True)).flatten(), (r_g - r_g.mean(1, keepdim=True)).flatten())
+        real = mask.bool() & ok[:, None]
+        self.metrics.update(v_outcome_corr=corr(V_row[ok], r[ok]), v_outcome_corr_within=within,
+                            adv_std=float(A[real].std()) if real.sum() > 1 else float("nan"))
+        return A
 
     @torch.no_grad()
     def _update(self, h_nKD, ok_nK, y_n):
@@ -306,12 +333,18 @@ class HiddenKMeans(HiddenValue):
         a, y = ro.assign(z), y_n[:, None].expand_as(ok_nK)[ok_nK]
         d_num, d_den = torch.zeros_like(ro.num).index_add_(0, a, y * w), torch.zeros_like(ro.den).index_add_(0, a, w)
         all_reduce_sum_(d_num, d_den)  # every process keeps the same counts
+        hit, V_C = d_den > 0, (ro.num + ro.prior) / (ro.den + 1)
+        cal_err = float((V_C - d_num / d_den.clamp(min=1e-12)).abs()[hit] @ d_den[hit] / d_den.sum()) if hit.any() else float("nan")
+        share = d_den[hit] / d_den.sum()
         if not ro.rescaled and d_den.sum() > 0:
             k = d_den.sum() / (1 - self.decay) / ro.den.sum()
             ro.num.mul_(k), ro.den.mul_(k), ro.rescaled.fill_(True)
         ro.num.mul_(self.decay).add_(d_num), ro.den.mul_(self.decay).add_(d_den)
         self.flops += self.head.flops_per_item() * len(z)
-        self.metrics.update(clusters_hit=int((d_den > 0).sum()), batch_rollouts=float(d_den.sum()))
+        V_C = (ro.num + ro.prior) / (ro.den + 1)
+        drift = float((V_C - self.v0_C.to(V_C.device)).abs() @ ro.den / ro.den.sum())
+        self.metrics.update(clusters_hit=int(hit.sum()), batch_rollouts=float(d_den.sum()), cal_err=cal_err, value_drift=drift,
+                            eff_clusters=float(torch.exp(-(share * share.log()).sum())) if hit.any() else float("nan"))
 
 
 class HiddenCluster(AdvantageEstimator):

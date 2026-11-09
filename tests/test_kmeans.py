@@ -71,6 +71,9 @@ def test_hidden_kmeans_online_update(tmp_path):
     torch.testing.assert_close(ro.den.sum(), den0 * k * 0.5 + 3)
     torch.testing.assert_close(ro.num.sum(), num0 * k * 0.5 + 2)  # 2 successes
     assert bool(ro.rescaled) and est.flops > 0 and est.metrics["batch_rollouts"] == 3.0
+    m = est.metrics
+    assert 1 <= m["eff_clusters"] <= m["clusters_hit"] <= 3 and 0 <= m["cal_err"] <= 1 and m["value_drift"] >= 0
+    assert {"v_outcome_corr", "v_outcome_corr_within", "adv_std"} <= set(m) and m["adv_std"] > 0
     num1, den1 = ro.num.sum(), ro.den.sum()
     est(r, 2, slice(0, 4), obs)  # no second rescale
     torch.testing.assert_close(ro.den.sum(), den1 * 0.5 + 3)
@@ -101,6 +104,21 @@ def test_hidden_value_fixed_projection_without_dropout(tmp_path):
     est.train(True)
     est(torch.tensor([1.0, 0.0, 1.0, 0.0]), 2, slice(0, 4), obs)
     assert len(modes) == 3 and not any(modes)  # observe + 2 fit steps
+
+
+def test_corr_and_calibration_error(tmp_path):
+    """cal_err: one cluster whose value is 0.5 sees 3 successes in 3 rollouts -> |0.5 - 1| = 0.5. corr: NaN when constant."""
+    from shape_rl.advantage import corr
+    assert corr(torch.ones(5), torch.arange(5.0)) != corr(torch.ones(5), torch.arange(5.0))  # NaN
+    torch.testing.assert_close(torch.tensor(corr(torch.arange(5.0), 2 * torch.arange(5.0))), torch.tensor(1.0))
+    path = cluster_head_file(tmp_path / "h.pt", D=8, C=1)
+    spec = torch.load(path)
+    spec["state_dict"]["readout.num"], spec["state_dict"]["readout.den"] = torch.tensor([4.5]), torch.tensor([9.0])
+    torch.save(spec, path)  # V = (4.5 + 0.5) / 10 = 0.5
+    est = HiddenKMeans(path, decay=0.5, tokens=2)
+    obs = est.observe(torch.randn(3, 4, 8), torch.ones(3, 4, dtype=torch.long), torch.zeros(3, 4, dtype=torch.long))
+    est(torch.ones(3), 3, slice(0, 3), obs)
+    assert est.metrics["cal_err"] == pytest.approx(0.5) and est.metrics["eff_clusters"] == pytest.approx(1.0)
 
 
 def test_kmeans_more_clusters_than_items():

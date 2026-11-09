@@ -59,9 +59,8 @@ scripts/tmp_<exp>/    one-off scripts; delete once results are documented (ask f
    (`~/docs/agent-ecosystem/ci-push-gate.md`), no session pushes on its own. Never force-push or rewrite history.
 
 ## Cluster
-- Queues: always `kempner_requeue` (account `kempner_ydu_lab`) or `gpu_requeue` (account `ydu_lab`; denies kempner accounts), whichever has the earlier `sbatch --test-only` start. Other users set `SHAPE_RL_QUEUES` in `.env` (for example `kempner_requeue:kempner_krajan_lab`). Kaden (2026-11-08): the
-  premium partitions are allowed too (`kempner_h100`, `kempner_h200` with `kempner_krajan_lab`: no preemption, 2-day limit);
-  list them first in `SHAPE_RL_QUEUES` so that the earliest start wins. `kempner_rtx` only when needed; keep it to a minimum.
+- Queues: always `kempner_requeue` (account `kempner_ydu_lab`) or `gpu_requeue` (account `ydu_lab`; denies kempner accounts), whichever has the earlier `sbatch --test-only` start. Other users set `SHAPE_RL_QUEUES` in `.env` (for example `kempner_requeue:kempner_krajan_lab`). Kaden (2026-11-08): use
+  `kempner_requeue` freely; the paid premium partitions (`kempner_h100`, `kempner_h200`) only when he says so. `kempner_rtx` only when needed; keep it to a minimum.
 - `cluster/launch.py` picks the earliest (partition, account, GPU type) by `sbatch --test-only`; GPU types are >=80GB only (H200, H100, A100-80GB, RTX PRO 6000). `--rtx` adds `kempner_rtx`.
 - Requeue partitions preempt: a requeued job reuses its run dir (`paths.job_dir`) and resumes from the last checkpoint (with the FLOP count and the online estimator head: `shape_state.pt`); up to `save_steps` of work is lost. launch.py passes `exp=` and `code=<hash>`: a requeued job refuses changed code. SLURM logs append to `<output_root>/<exp>/slurm/`.
 - Code lives in git locally only. Every commit rsyncs the worktree to `fasrc:/n/holylabs/ydu_lab/Lab/jfan425/shape-rl/<branch>/` (`cluster/hooks/post-commit`, needs an open `ssh fasrc` ControlMaster; enable with `git config core.hooksPath cluster/hooks`). It writes `.gitinfo` (branch + commit), which gives `exp` on the cluster. Never edit code in these rsync mirrors. Exception: an agent running on the cluster works only in its own git clone (worktrees beside it, hook off) and pushes only when asked.
