@@ -25,6 +25,53 @@ def math(split="train"):
     return ds.filter(lambda x: bool(x["answer"]))
 
 
+def norm_problem(q: str) -> str:
+    """Normalized problem text for de-duplication and overlap checks: lower case, $ \\ { } as spaces, runs of space as one."""
+    import re
+
+    return re.sub(r"\s+", " ", re.sub(r"[$\\{}]", " ", q.lower())).strip()
+
+
+def _competition(rows, exclude):
+    """[(problem, answer)] -> Dataset: one row per distinct normalized problem (first kept), minus the problems whose normalized
+    text is listed in `exclude` (a JSON list; copies of evaluation problems, scripts/tmp_ssl-diag/dataset_check.py)."""
+    import json
+
+    drop = set(json.loads(open(exclude).read())) if exclude else set()
+    seen, out = set(), []
+    for q, a in rows:
+        k = norm_problem(q)
+        if k not in seen and k not in drop:
+            seen.add(k)
+            out.append({"prompt": _chat(q), "answer": str(a), "suite": "math"})
+    return datasets.Dataset.from_list(out)
+
+
+def deepscaler(exclude: str | None = None):
+    """DeepScaleR-Preview (agentica-org; competition problems such as AIME and AMC, about 39,000 distinct) with its answers."""
+    import pandas as pd
+    from huggingface_hub import hf_hub_download
+
+    df = pd.read_json(hf_hub_download("agentica-org/DeepScaleR-Preview-Dataset", "deepscaler.json", repo_type="dataset"))
+    return _competition(zip(df.problem, df.answer), exclude)
+
+
+DAPO_HEAD = ("Solve the following math problem step by step. The last line of your response should be of the form Answer: $Answer "
+             "(without quotes) where $Answer is the answer to the problem.\n\n")
+DAPO_TAIL = "\n\nRemember to put your answer on its own line after \"Answer:\"."
+
+
+def dapo17k(exclude: str | None = None):
+    """DAPO-Math-17k (BytedTsinghua-SIA; 17,006 distinct problems with integer answers; the published file repeats each about
+    105 times) without its answer-format instruction, so every set uses MATH_PROMPT."""
+    import pandas as pd
+    from huggingface_hub import hf_hub_download
+
+    df = pd.read_parquet(hf_hub_download("BytedTsinghua-SIA/DAPO-Math-17k", "data/dapo-math-17k.parquet", repo_type="dataset"))
+    rows = ((m[0]["content"].removeprefix(DAPO_HEAD).removesuffix(DAPO_TAIL), r["ground_truth"]) for m, r in zip(df.prompt, df.reward_model))
+    return _competition(rows, exclude)
+
+
 def by_solve_rate(sources: dict, rollouts: str, cap: int, lo: float = 0.0, hi: float = 1.0, passes: int = 1, seed: int = 0):
     """The source prompts whose base-model solve rate r satisfies lo < r < hi (default: solved sometimes, not always).
     r = mean RL reward of the stage-A samples of a rollout dataset (shape_rl.rollout, `<rollouts>/rollout/s*.prompts.parquet`)

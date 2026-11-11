@@ -243,6 +243,9 @@ def run(cfg, engine=None):
         write(sample_prompts(eng, tok, load_prompts(cfg).iloc[cfg.shard::cfg.num_shards], cfg, ck), pf)
         ck.f.unlink()
         print(f"[rollout] shard {cfg.shard}: stage A {time.time() - t0:.0f}s", flush=True)
+    if not R.branch:  # stage A only
+        (out / "rollout" / f"s{cfg.shard:03d}.done").touch()
+        return
     prompts = pd.read_parquet(pf)
     kept = prompts[(prompts.pass_rate > 0) & (prompts.pass_rate < 1)].reset_index(drop=True)
     n_chunks = -(-len(kept) // R.chunk_prompts)

@@ -1,0 +1,5 @@
+# @package data.train.dapo17k
+# DAPO-Math-17k (shape_rl.data.dapo17k), one row per distinct problem, its answer-format instruction replaced by MATH_PROMPT;
+# copies of evaluation problems (MATH-500: 28 flagged, AIME 2024 and GSM8K test: none) dropped (scripts/tmp_ssl-diag/dataset_check.py).
+_target_: shape_rl.data.dapo17k
+exclude: ${output_root}/ssl-diag/dataset_check/exclude_dapo17k.json

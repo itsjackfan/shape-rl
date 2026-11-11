@@ -1,5 +1,6 @@
 # Counterfactual rollouts (shape_rl.rollout). Response cap: model.max_new_tokens.
 num_prompts: 1000      # seeded draw from the train pool, before the 0 < pass rate < 1 filter
+branch: true           # false: stage A only (samples and grades, no continuations)
 samples: 8             # traces per prompt for the pass-rate filter
 temperature: 1.0       # policy sampling (= train.temperature)
 max_correct: 2         # traces branched per prompt
