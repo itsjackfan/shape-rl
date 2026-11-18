@@ -43,3 +43,6 @@ TRAIN PIPELINE:
     a. at each step, inject something like "the correct answer is: (ANSWER)" and measure the log-likelihood of this appearing next, as well as check what the LLM itself will generate (collect hidden state + logprobs output)
 2. given this dataset, contrastively learn across hidden states a landscape / encoding that can accurately predict on a held-out test set
 3. check if this offers RLVR training benefit
+
+    - 2026-11-18 09:17 `s0-data`: train pipeline step 1
+    - 2026-11-18 09:17 `s0-belief`: train pipeline step 2 based on hidden states + ablated auxiliary info/loss
