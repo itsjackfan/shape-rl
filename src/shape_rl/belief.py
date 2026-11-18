@@ -14,13 +14,12 @@ import hydra
 import numpy as np
 import pandas as pd
 import torch
-from omegaconf import OmegaConf
 from safetensors.torch import save_file
 
 from shape_rl import paths
 from shape_rl.hidden import load_model, states_at, trace_pass
 from shape_rl.rewards import _match, grade
-from shape_rl.rollout import write
+from shape_rl.rollout import check_config, write
 
 
 def split_cue(tok, cue: str, gold: str) -> tuple[list[int], list[int]]:
@@ -142,10 +141,9 @@ def run(cfg):
     paths.guard(cfg)
     from transformers import AutoTokenizer
 
-    out, B = paths.job_dir(paths.run_dir(cfg)), cfg.belief
-    if not (out / "config.yaml").exists():
-        OmegaConf.save(cfg, out / "config.yaml", resolve=True)
-    (out / "belief").mkdir(exist_ok=True)
+    out, B = paths.run_dir(cfg), cfg.belief
+    (out / "belief").mkdir(parents=True, exist_ok=True)
+    check_config(out, cfg)  # shards share one dir and must share its config; a different config still refuses (never overwritten)
     prompts = pd.concat([pd.read_parquet(f) for f in sorted((Path(cfg.output_root) / B.data / "rollout").glob("s*.prompts.parquet"))],
                         ignore_index=True)
     if B.mixed_only:

@@ -108,3 +108,20 @@ def test_belief_smoke(cfg_factory, monkeypatch):
         N, D = st["h_cue"].shape
         assert N == len(rows) == rows.row.max() + 1 and {"h1_w1", "h1_w4", "h2_w1", "h2_w4", "h_cue"} <= set(st)
         assert st["h2_w1"].shape == (N, D) and st["h2_w1"].dtype == torch.bfloat16
+
+
+@pytest.mark.slow
+def test_belief_shards_share_dir(cfg_factory, monkeypatch):
+    from transformers import AutoTokenizer
+
+    monkeypatch.setattr(datasets, "load_dataset", lambda path, *a, **k: datasets.Dataset.from_dict(RAW[path]))
+    rcfg = cfg_factory("rollout", overrides=["model=tiny", "rollout.samples=4", "rollout.max_correct=0", "rollout.max_incorrect=0"])
+    rollout.run(rcfg, engine=FakeEngine(AutoTokenizer.from_pretrained(rcfg.model.path)))
+    common = ["model=tiny", "ablation=abl-belief", "belief.data=test-exp/abl", "belief.stride=2", "belief.layers=[1,2]", "belief.windows=[1]",
+              "belief.batch_tokens=256", "belief.chunk_traces=8", "num_shards=2"]
+    for shard in (0, 1):  # the second shard finds the dir the first one made
+        belief.run(cfg_factory("belief", overrides=[*common, f"shard={shard}"]))
+    out = belief.paths.run_dir(cfg_factory("belief", overrides=common)) / "belief"
+    assert (out / "s000_c000.parquet").exists() and (out / "s001_c000.parquet").exists() and (out / "s001.done").exists()
+    with pytest.raises(FileExistsError):  # a different config in the same ablation dir
+        belief.run(cfg_factory("belief", overrides=[*common, "shard=0", "belief.stride=3"]))
