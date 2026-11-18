@@ -245,7 +245,7 @@ def run(cfg, engine=None):
         print(f"[rollout] shard {cfg.shard}: stage A {time.time() - t0:.0f}s", flush=True)
     prompts = pd.read_parquet(pf)
     kept = prompts[(prompts.pass_rate > 0) & (prompts.pass_rate < 1)].reset_index(drop=True)
-    n_chunks = -(-len(kept) // R.chunk_prompts)
+    n_chunks = 0 if R.max_correct + R.max_incorrect == 0 else -(-len(kept) // R.chunk_prompts)  # stage A only (belief.py)
     for c in range(n_chunks):
         f = out / "rollout" / f"s{cfg.shard:03d}_c{c:03d}.parquet"
         if f.exists():

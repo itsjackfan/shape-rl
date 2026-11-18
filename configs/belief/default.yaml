@@ -1,0 +1,11 @@
+data: ???              # rollout dataset dir <exp>/<ablation> under output_root (rollout/s*.prompts.parquet)
+mixed_only: true       # prompts with 0 < pass rate < 1 (within-prompt contrast); false = every sampled trace
+stride: 64             # anchor every `stride` response tokens, plus t = 0 and t = T - 1
+cue: "\n\nSo the final answer is \\boxed{"
+layers: [16, 24, 32]   # hidden_states indices (32 = post-norm last layer of Qwen3.5-4B)
+windows: [1, 32, 128]  # mean state over the last w response positions
+recent: 32             # attention mass on the last `recent` keys
+attention: true        # eager attention on the full-attention layers (8 of 32 in Qwen3.5-4B); false = sdpa, NaN stats
+greedy_tokens: 0       # > 0: also greedy-decode the answer after the cue (a second prefill per anchor: doubles the cost)
+batch_tokens: 32768    # padded tokens per forward pass
+chunk_traces: 64       # traces per resumable output chunk

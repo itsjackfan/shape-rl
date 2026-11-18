@@ -34,3 +34,12 @@ Failed experiments: add an entry here on main with branch, code changes, and why
 - 2026-11-06 04:48 EST — c3: [agent] C3: k-means (64 clusters) on the best contrastive z, cluster-mean value; dataset cf-data/full, 3 seeds
 - 2026-11-06 06:01 EST — ssl-smoke: [agent] ssl launcher smoke on CPU (--gpus 0): b2, one seed, on the 9-chunk preliminary index of cf-data/full (pipeline check, not a result)
 - 2026-11-06 06:04 EST — ssl-smoke2: [agent] ssl launcher smoke on CPU (--gpus 0), rerun after the empty-test fix: b2, one seed, preliminary index of cf-data/full (pipeline check, not a result)
+
+## ssl-1
+- 2026-11-17 17:07 `ssl-1`: attempt to create an encoded association between the specific token identities / model hidden states at decode-time and prospecive task success
+
+TRAIN PIPELINE:
+1. pass the model over and over across a subset of prompts with verifiable rewards, collecting model hidden states and encoding them at every point in time
+    a. at each step, inject something like "the correct answer is: (ANSWER)" and measure the log-likelihood of this appearing next, as well as check what the LLM itself will generate (collect hidden state + logprobs output)
+2. given this dataset, contrastively learn across hidden states a landscape / encoding that can accurately predict on a held-out test set
+3. check if this offers RLVR training benefit
