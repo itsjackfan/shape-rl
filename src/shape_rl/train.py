@@ -41,6 +41,9 @@ def run(cfg):
     if logger:
         trainer.add_callback(logger)
     trainer.train(resume_from_checkpoint=last_complete_checkpoint(out))  # non-None only after a requeue
+    final = out / f"checkpoint-{trainer.state.global_step}"
+    if not final.exists():  # the last step fell between save_steps / FLOP marks: weights only (no resume state)
+        trainer.save_model(str(final))
     if logger:
         logger.finish()
     return trainer

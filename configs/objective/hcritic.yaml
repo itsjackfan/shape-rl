@@ -3,7 +3,7 @@
 defaults: [_base, _self_]
 estimator:
   _target_: shape_rl.advantage.HiddenValue
-  init: ${output_root}/rl-ready/b3-head/head_seed0.pt  # `launch.py ssl estimator=b3 ablation=b3-head ssl.seeds=[0]` on branch rl-ready
+  init: ${output_root}/${exp}/b3-head/head_seed0.pt  # `launch.py ssl estimator=b3 ablation=b3-head ssl.seeds=[0]` on this branch first
   train: all
   lam: 0.95  # step-level credit: GAE over V(s_t) (lam = 1: r - V(s_t), a baseline only)
   combine: replace

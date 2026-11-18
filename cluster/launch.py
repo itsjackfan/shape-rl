@@ -51,13 +51,13 @@ def best_queue(gpus, rtx, time="2-00:00:00", qs=None, extra=()):
 
 def main(argv):
     parser = argparse.ArgumentParser()
-    parser.add_argument("entry", choices=["train", "eval", "rollout", "encode", "ssl"])
+    parser.add_argument("entry", choices=["train", "eval", "rollout", "encode", "ssl", "belief"])
     parser.add_argument("--gpus", type=int, default=1)
     parser.add_argument("--rtx", action="store_true", help="also allow kempner_rtx (keep to a minimum)")
     parser.add_argument("--time", default="2-00:00:00")
     parser.add_argument("--queues", default=os.environ.get("SHAPE_RL_QUEUES") or None,
                         help="partition:account[:gpu],... (default: $SHAPE_RL_QUEUES, else QUEUES x GPUS)")
-    parser.add_argument("--shards", type=int, default=0, help="rollout/encode: submit N jobs with shard=i num_shards=N")
+    parser.add_argument("--shards", type=int, default=0, help="rollout/encode/belief: submit N jobs with shard=i num_shards=N")
     parser.add_argument("--sbatch", default="", help="extra sbatch flags, e.g. '--cpus-per-gpu=8 --mem-per-gpu=64G'")
     args, overrides = parser.parse_known_args(argv)
     with initialize_config_dir(config_dir=str(ROOT / "configs"), version_base=None):
