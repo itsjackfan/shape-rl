@@ -52,11 +52,13 @@ def job_dir(path) -> Path:
 
 
 def check_logged(log_path, exp: str, ablation: str):
-    """Run guard: EXPERIMENT_LOG.md must have a `- ... — <ablation>: ...` line under `## <exp>` before any run."""
+    """Run guard: EXPERIMENT_LOG.md must have a `- ... <ablation>: ...` line (indented or not; `<ablation>` may be in
+    backticks) under `## <exp>` before any run."""
     text = Path(log_path).read_text() if Path(log_path).exists() else ""
     sections = ("\n" + text).split("\n## ")
     section = next((s for s in sections if s.split()[:1] == [exp]), "")
-    if not any(line.startswith("- ") and f" {ablation}:" in line for line in section.splitlines()):
+    tags = (f" {ablation}:", f" `{ablation}`:")
+    if not any(line.lstrip().startswith("- ") and any(t in line for t in tags) for line in section.splitlines()):
         raise RuntimeError(f"Log this ablation first: add `- YYYY-MM-DD HH:MM EST — {ablation}: <what it tests>` under `## {exp}` in {log_path}.")
 
 
