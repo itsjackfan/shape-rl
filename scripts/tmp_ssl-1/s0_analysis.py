@@ -20,17 +20,18 @@ BINS = [0, 0.1, 0.25, 0.5, 0.75, 0.9, 1.0001]
 BIN_NAMES = ["0-10", "10-25", "25-50", "50-75", "75-90", "90-100"]
 
 
-def load(run, layers, windows):
+def load(run):
     files = sorted((run / "belief").glob("s*_c*.parquet"))
-    df = pd.concat([pd.read_parquet(f) for f in files], ignore_index=True)
-    feats = {}
-    for key in [f"h{k}_w{w}" for k in layers for w in windows] + ["h_cue"]:
-        parts = []
-        for f in files:
-            with safe_open(run / "belief" / f"{f.stem}.safetensors", "pt") as st:
-                parts.append(st.get_tensor(key).float().numpy())
-        feats[key] = np.concatenate(parts)
-    return df, feats
+    return pd.concat([pd.read_parquet(f) for f in files], ignore_index=True), files
+
+
+def feature(run, files, key, rows):
+    """One feature over all chunks, float32, selected rows (loaded one at a time: ~0.7 GB each for the full dataset)."""
+    parts = []
+    for f in files:
+        with safe_open(run / "belief" / f"{f.stem}.safetensors", "pt") as st:
+            parts.append(st.get_tensor(key).float().numpy())
+    return np.concatenate(parts)[rows]
 
 
 def prepare(df):
@@ -155,10 +156,11 @@ def infonce_encoder(h_tr, df_tr, dim=128, steps=300, batch=512, tau=0.1, seed=0)
     return lambda h: torch.nn.functional.normalize(g(torch.tensor(h)), dim=-1).detach().numpy()
 
 
-def hop2(feats, df, steps):
+def hop2(run, files, rows, keys, df, steps):
     tr, ev = (~df["is_eval"]).values, df["is_eval"].values
     out = {}
-    for key, h in feats.items():
+    for key in keys:
+        h = feature(run, files, key, rows)
         mu, sd = h[tr].mean(0), h[tr].std(0) + 1e-6
         hs = (h - mu) / sd
         res = {"cosine_floor": cosine_floor(h[ev], df[ev].reset_index(drop=True))}
@@ -198,15 +200,16 @@ def main():
     ap.add_argument("--out", default=None, help="output dir (default <run>/analysis)")
     a = ap.parse_args()
     run = Path(a.run)
-    df, feats = load(run, [int(x) for x in a.layers.split(",")], [int(x) for x in a.windows.split(",")])
+    df, files = load(run)
     df = prepare(df)
-    feats = {k: v[df.index.values] for k, v in feats.items()}
+    rows = df.index.values
     df = df.reset_index(drop=True)
+    keys = [f"h{k}_w{w}" for k in a.layers.split(",") for w in a.windows.split(",")] + ["h_cue"]
     stats = {"anchors": len(df), "traces": int(df.trace_id.nunique()), "prompts": int(df.prompt_id.nunique()),
              "eval_prompts": int(df[df["is_eval"]].prompt_id.nunique()), "solved_rate": float(df.groupby("trace_id").y.first().mean()),
              "db_mean_solved_by_bin": {b: float(df[(df.bin == b) & (df.y == 1)].db.mean()) for b in BIN_NAMES},
              "db_mean_failed_by_bin": {b: float(df[(df.bin == b) & (df.y == 0)].db.mean()) for b in BIN_NAMES}}
-    res = {"stats": stats, "hop1": hop1(df), "hop2": hop2(feats, df, a.steps)}
+    res = {"stats": stats, "hop1": hop1(df), "hop2": hop2(run, files, rows, keys, df, a.steps)}
     out = Path(a.out) if a.out else run / "analysis"
     out.mkdir(parents=True, exist_ok=True)
     (out / "s0_metrics.json").write_text(json.dumps(res, indent=1, default=float))
