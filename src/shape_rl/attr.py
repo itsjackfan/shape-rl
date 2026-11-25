@@ -1,8 +1,9 @@
 """Counterfactual token attribution (spr). Per selected trace: P prompt tokens, response r_0..r_{T-1} cut before its final
 \\boxed (the trace minus its stated answer). Remove a set S of response positions (the tokens are deleted: the sequence gets
-shorter), append cue + gold + "}", and score
-  b(S)       = sum log p(gold tokens | prompt + r without S + cue)    (belief.gold_scores)
-  ent_gold(S) = mean entropy of pi at the gold tokens.
+shorter), append a cue that ends in \boxed{ (cue: null = the trace's own text from r_T up to its final \boxed{), and probe:
+  teacher-forced (generate.n = 0): b(S)  = sum log p(gold + "}" | prompt + r without S + cue)    (belief.gold_scores)
+                                   ent_gold(S) = mean entropy of pi at the gold tokens
+  generative (generate.n > 0):     p_correct(S) = mean grade of generate.n answers sampled after the cue (vLLM)
 S = union of windows [start, start + size). One row per (trace, S); the reference S = {} has no windows.
 Token attribution (offline): phi_t = mean of b({}) - b(S) over the sets S that hold t (loo), or a regression of b(S) on the
 membership of S (shapley). Trace and anchor indexing as in belief.py (trace_id joins the two).
@@ -11,6 +12,7 @@ Shapes: B batch, L padded length, P scored tokens, T response length after the c
 import bisect
 import time
 import zlib
+from functools import partial
 
 import hydra
 import numpy as np
@@ -21,7 +23,8 @@ from hydra.utils import instantiate
 from shape_rl import paths
 from shape_rl.belief import batches, gold_scores, load_traces, padded, split_cue
 from shape_rl.hidden import load_model
-from shape_rl.rollout import check_config, write
+from shape_rl.rewards import grade, stop_ids
+from shape_rl.rollout import Engine, check_config, write
 
 
 def loo_sets(T: int, rng, sizes, step: int) -> list[tuple[list[int], list[int]]]:
@@ -52,29 +55,55 @@ def cut_before_box(tok, ids: list[int]) -> list[int]:
     return ids[:bisect.bisect(range(len(ids) + 1), i, key=lambda k: len(tok.decode(ids[:k]))) - 1]
 
 
-def chunk_rows(model, tok, traces: pd.DataFrame, A, make_sets, seed, device) -> pd.DataFrame:
-    """-> one row per (trace, removal set): starts, sizes, b, ent_gold."""
-    cue_gold = {a: split_cue(tok, A.cue, a) for a in traces.answer.unique()}
-    rows, seqs, n_gold = [], [], []
-    for tr in traces.itertuples():
-        r_T = np.array(cut_before_box(tok, tr.ids), dtype=np.int64)
-        cue_ids, gold_ids = cue_gold[tr.answer]
-        rng = np.random.default_rng([seed, zlib.crc32(tr.trace_id.encode())])
-        for starts, sizes in [([], [])] + make_sets(len(r_T), rng):
-            rows.append(dict(prompt_id=tr.prompt_id, trace_id=tr.trace_id, split=tr.split, pass_rate=tr.pass_rate, T=len(r_T),
-                             starts=starts, sizes=sizes))
-            seqs.append(tr.prompt_ids + r_T[kept(len(r_T), starts, sizes)].tolist() + cue_ids + gold_ids)
-            n_gold.append(len(gold_ids))
-    b_N, ent_N = np.empty(len(rows)), np.empty(len(rows))
-    for batch in batches([len(s) for s in seqs], A.batch_tokens):
+def box_prefix(tok, ids: list[int], n: int) -> str:
+    """The trace's own text from response token n (cut_before_box) up to and including its final \\boxed{."""
+    text = tok.decode(ids)
+    return text[len(tok.decode(ids[:n])):text.rfind("\\boxed") + len("\\boxed{")]
+
+
+def logprob_scores(model, tok, prefixes, cues, golds, batch_tokens, device) -> dict:
+    """Teacher-forced gold + "}" after prefix + cue -> {b, ent_gold} per row."""
+    split = {(c, g): split_cue(tok, c, g) for c, g in set(zip(cues, golds))}
+    seqs = [p + split[c, g][0] + split[c, g][1] for p, c, g in zip(prefixes, cues, golds)]
+    n_gold = [len(split[c, g][1]) for c, g in zip(cues, golds)]
+    b_N, ent_N = np.empty(len(seqs)), np.empty(len(seqs))
+    for batch in batches([len(s) for s in seqs], batch_tokens):
         ids_BL, mask_BL = padded([seqs[k] for k in batch], device)
         n_B = torch.tensor([n_gold[k] for k in batch], device=device)
         lp_BP, ent_BP, _ = gold_scores(model, ids_BL, mask_BL, n_B)
         b_N[batch], ent_N[batch] = lp_BP.sum(1).cpu().numpy(), (ent_BP.sum(1) / n_B).cpu().numpy()
-    return pd.DataFrame(rows).assign(b=b_N, ent_gold=ent_N)
+    return {"b": b_N, "ent_gold": ent_N}
 
 
-def run(cfg):
+def generate_scores(eng, tok, prefixes, cues, golds, G) -> dict:
+    """G.n answers sampled after prefix + cue (the cue opens \\boxed{), each graded as cue + answer -> {p_correct} per row."""
+    cue_ids, acc = {c: tok(c, add_special_tokens=False).input_ids for c in set(cues)}, {}
+
+    def done(k, outs):
+        acc[k] = np.mean([grade(cues[k] + tok.decode(o, skip_special_tokens=True), True, golds[k]) for o, _ in outs])
+
+    eng.run([p + cue_ids[c] for p, c in zip(prefixes, cues)], G.n, [G.max_tokens] * len(prefixes), G.temperature,
+            list(range(len(prefixes))), done, lambda: None)
+    return {"p_correct": np.array([acc[k] for k in range(len(prefixes))])}
+
+
+def chunk_rows(score, tok, traces: pd.DataFrame, A, make_sets, seed) -> pd.DataFrame:
+    """-> one row per (trace, removal set): starts, sizes + the probe's columns (score)."""
+    rows, prefixes, cues = [], [], []
+    for tr in traces.itertuples():
+        r_T = np.array(cut_before_box(tok, tr.ids), dtype=np.int64)
+        cue = A.cue if A.cue is not None else box_prefix(tok, tr.ids, len(r_T))
+        rng = np.random.default_rng([seed, zlib.crc32(tr.trace_id.encode())])
+        for starts, sizes in [([], [])] + make_sets(len(r_T), rng):
+            rows.append(dict(prompt_id=tr.prompt_id, trace_id=tr.trace_id, split=tr.split, pass_rate=tr.pass_rate, T=len(r_T),
+                             starts=starts, sizes=sizes, answer=tr.answer))
+            prefixes.append(tr.prompt_ids + r_T[kept(len(r_T), starts, sizes)].tolist())
+            cues.append(cue)
+    df = pd.DataFrame(rows)
+    return df.assign(**score(tok, prefixes, cues, list(df.answer)))
+
+
+def run(cfg, engine=None):
     paths.guard(cfg)
     from transformers import AutoTokenizer
 
@@ -82,15 +111,17 @@ def run(cfg):
     (out / "attr").mkdir(parents=True, exist_ok=True)
     check_config(out, cfg)  # shards share one dir and its config (as belief.py)
     traces, make_sets = load_traces(cfg, A), instantiate(A.sets)
-    tok, device, model = AutoTokenizer.from_pretrained(cfg.model.path), "cuda" if torch.cuda.is_available() else "cpu", None
+    tok, device, score = AutoTokenizer.from_pretrained(cfg.model.path), "cuda" if torch.cuda.is_available() else "cpu", None
     n_chunks = -(-len(traces) // A.chunk_traces)
     for c in range(n_chunks):
         f = out / "attr" / f"s{cfg.shard:03d}_c{c:03d}.parquet"
         if f.exists():
             continue
-        model = model or load_model(cfg.model.path).to(device)
+        if score is None:
+            score = (partial(generate_scores, engine or Engine(cfg, stop_ids(tok, cfg.model.path)), G=A.generate) if A.generate.n else
+                     partial(logprob_scores, load_model(cfg.model.path).to(device), batch_tokens=A.batch_tokens, device=device))
         t0 = time.time()
-        df = chunk_rows(model, tok, traces.iloc[c * A.chunk_traces:(c + 1) * A.chunk_traces], A, make_sets, cfg.seed, device)
+        df = chunk_rows(score, tok, traces.iloc[c * A.chunk_traces:(c + 1) * A.chunk_traces], A, make_sets, cfg.seed)
         write(df, f)
         print(f"[attr] shard {cfg.shard} chunk {c + 1}/{n_chunks}: {len(df)} sets, {time.time() - t0:.0f}s", flush=True)
     (out / "attr" / f"s{cfg.shard:03d}.done").touch()

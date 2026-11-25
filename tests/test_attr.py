@@ -50,3 +50,28 @@ def test_attr_smoke(cfg_factory, monkeypatch):
         assert np.isfinite(df.b).all() and (df.b <= 0).all() and (df.ent_gold >= 0).all()
         want = ref.set_index("trace_id")["T"] + 1 if scheme == "loo" else 6
         assert (df.groupby("trace_id").size().sort_index() == (want.sort_index() if scheme == "loo" else want)).all()
+
+
+def test_box_prefix():
+    from transformers import AutoTokenizer
+
+    tok = AutoTokenizer.from_pretrained(TINY)
+    ids = tok("x = 2, so \\boxed{2} and \\boxed{3}", add_special_tokens=False).input_ids + [tok.eos_token_id]
+    n = len(attr.cut_before_box(tok, ids))
+    assert (tok.decode(ids[:n]) + attr.box_prefix(tok, ids, n)).endswith("and \\boxed{")
+
+
+@pytest.mark.slow
+def test_attr_generative_smoke(cfg_factory, monkeypatch):
+    from transformers import AutoTokenizer
+
+    monkeypatch.setattr(datasets, "load_dataset", lambda path, *a, **k: datasets.Dataset.from_dict(RAW[path]))
+    rcfg = cfg_factory("rollout", overrides=["model=tiny", "rollout.samples=4", "rollout.max_correct=0", "rollout.max_incorrect=0"])
+    eng = FakeEngine(AutoTokenizer.from_pretrained(rcfg.model.path))
+    rollout.run(rcfg, engine=eng)
+    cfg = cfg_factory("attr", overrides=["model=tiny", "ablation=abl-gen", "attr.data=test-exp/abl", "attr.sets.sizes=[1]",
+                                         "attr.cue=null", "attr.generate.n=2", "attr.chunk_traces=1"])
+    attr.run(cfg, engine=eng)
+    df = pd.concat([pd.read_parquet(f) for f in sorted((attr.paths.run_dir(cfg) / "attr").glob("s000_c*.parquet"))], ignore_index=True)
+    assert df.p_correct.between(0, 1).all() and (df.starts.map(len) == 0).sum() == df.trace_id.nunique() >= 1
+    assert (df[df.answer == "2"].p_correct == 0.5).all()  # FakeEngine alternates "so \boxed{2}" / "{3}": graded by its own last box

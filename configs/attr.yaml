@@ -4,7 +4,10 @@ defaults:
   - base
   - model: qwen3.5-4b
   - attr: loo
+  - rollout: default  # vLLM engine settings (generative probe)
   - _self_
 
 shard: 0  # this job's traces: traces[shard::num_shards]
 num_shards: 1
+rollout:
+  max_prompt_len: 1100  # vLLM max_model_len = this + model.max_new_tokens + 1: room for the cue and generate.max_tokens
