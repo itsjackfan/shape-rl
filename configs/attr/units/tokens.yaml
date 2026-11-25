@@ -1,0 +1,3 @@
+_target_: shape_rl.attr.token_units
+_partial_: true
+size: 1  # tokens per unit

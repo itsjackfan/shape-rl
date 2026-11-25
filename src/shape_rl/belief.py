@@ -8,6 +8,7 @@ b_t = sum log p(gold tokens | prompt + r_<t + cue); ent_gold = mean entropy of p
 layers; h{layer}_w{w} = mean state over the last w response positions ending at P + t - 1 (t = 0: the prompt-only state).
 """
 import time
+from functools import lru_cache
 from pathlib import Path
 
 import hydra
@@ -62,9 +63,10 @@ def padded(seqs, device):
 
 
 @torch.no_grad()
-def gold_scores(model, ids_BL, mask_BL, n_B) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+def gold_scores(model, ids_BL, mask_BL, n_B, accept_BV=None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Score the last n_B[b] valid tokens of each row -> log p(token | preceding tokens) [B, P], the entropy of pi before each
-    scored token [B, P] (both 0 past n_B[b]), and the post-norm state before the first scored token [B, D] (its logits are the belief)."""
+    scored token [B, P] (both 0 past n_B[b]), and the post-norm state before the first scored token [B, D] (its logits are the belief).
+    accept_BV: the last scored token is scored as the total probability of these tokens (closing_masks)."""
     L_B, off = mask_BL.sum(1), torch.arange(int(n_B.max()), device=ids_BL.device)
     pos_BP = ((L_B - n_B - 1)[:, None] + off).clamp(0, ids_BL.shape[1] - 1)
     x_BPD = states_at(model, ids_BL, mask_BL, pos_BP)
@@ -72,8 +74,29 @@ def gold_scores(model, ids_BL, mask_BL, n_B) -> tuple[torch.Tensor, torch.Tensor
     tgt_BP = ids_BL.gather(1, (pos_BP + 1).clamp(max=ids_BL.shape[1] - 1))
     keep_BP = off[None] < n_B[:, None]
     lp_BP = lp_BPV.gather(-1, tgt_BP[..., None])[..., 0] * keep_BP
+    if accept_BV is not None:
+        b_B, last_B = torch.arange(len(n_B), device=n_B.device), n_B - 1
+        lp_BP[b_B, last_B] = lp_BPV[b_B, last_B].masked_fill(~accept_BV, float("-inf")).logsumexp(-1)
     ent_BP = -(lp_BPV.exp() * lp_BPV).sum(-1) * keep_BP
     return lp_BP, ent_BP, x_BPD[:, 0]
+
+
+@lru_cache(maxsize=4)
+def vocab_texts(tok) -> tuple[str, ...]:
+    return tuple(tok.batch_decode([[i] for i in range(len(tok))]))
+
+
+@lru_cache(maxsize=64)
+def _starting_with(tok, text: str, V: int) -> torch.Tensor:
+    m_V = torch.zeros(V, dtype=torch.bool)
+    m_V[:len(tok)] = torch.tensor([t.startswith(text) for t in vocab_texts(tok)])
+    return m_V
+
+
+def closing_masks(tok, last_ids, V: int) -> torch.Tensor:
+    """[B, V]: the tokens whose text starts with the text of last_ids[b], the closing token of the gold. A lone "}" is rare
+    after a trace that ends in "$": the model writes "}$" or "}." (single tokens in Qwen), so all of them count as the close."""
+    return torch.stack([_starting_with(tok, tok.decode([i]), V) for i in last_ids])
 
 
 def answer_logprob(model, ids_BL, mask_BL, n_B) -> tuple[torch.Tensor, torch.Tensor]:
@@ -146,7 +169,8 @@ def chunk_rows(model, tok, traces: pd.DataFrame, B, device):
     for batch in batches([len(s) for s in cue_seqs], B.batch_tokens):
         ids_BL, mask_BL = padded([cue_seqs[k] for k in batch], device)
         n_B = torch.tensor([len(golds[k]) for k in batch], device=device)
-        lp_BP, ent_BP, h_BD = gold_scores(model, ids_BL, mask_BL, n_B)
+        accept_BV = closing_masks(tok, [golds[k][-1] for k in batch], model.lm_head.out_features).to(device)
+        lp_BP, ent_BP, h_BD = gold_scores(model, ids_BL, mask_BL, n_B, accept_BV)
         b_N[batch], ent_N[batch] = lp_BP.sum(1).cpu().numpy(), (ent_BP.sum(1) / n_B).cpu().numpy()
         for i, k in enumerate(batch):
             cue_N[k] = h_BD[i].to("cpu", torch.bfloat16)

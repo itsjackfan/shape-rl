@@ -1,0 +1,4 @@
+# Paragraphs: text between blank lines.
+_target_: shape_rl.attr.text_units
+_partial_: true
+sep: "\n\n"

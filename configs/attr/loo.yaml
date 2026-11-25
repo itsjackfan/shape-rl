@@ -1,3 +1,3 @@
 # Sliding windows: every start (stride `step`) of every size; phi_t averages the windows that hold t.
 defaults: [_base, _self_]
-sets: {_target_: shape_rl.attr.loo_sets, _partial_: true, sizes: [4, 16, 64], step: 1}
+sets: {_target_: shape_rl.attr.loo_sets, _partial_: true, sizes: [4, 16, 64], step: 1}  # sizes: units per window

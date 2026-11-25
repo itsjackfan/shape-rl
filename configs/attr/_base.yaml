@@ -1,4 +1,6 @@
 # Shared by every removal-set scheme (Hydra defaults).
+defaults:
+  - units: tokens  # unit of removal: tokens (blocks of units.size), lines, paragraphs (blank-line separated)
 data: ???              # rollout dataset dir <exp>/<ablation> under output_root (rollout/s*.prompts.parquet)
 mixed_only: true       # prompts with 0 < pass rate < 1
 max_correct: 1         # first finished correct / incorrect traces per prompt (rollout.select_traces)

@@ -19,6 +19,6 @@ if [ "$entry" = train ]; then
 elif [ "$entry" = eval ]; then
   uv run --no-sync --env-file .env python -m shape_rl.evaluate eval.backend=vllm \
     "eval.backend_args='tensor_parallel_size=$N,gpu_memory_utilization=0.85'" "$@"
-else  # rollout | encode | ssl | belief | attr: one GPU (ssl may run with --gpus 0), one shard
+else  # rollout | encode | ssl | belief | attr | rescore: one GPU (ssl may run with --gpus 0), one shard
   uv run --no-sync --env-file .env python -m "shape_rl.$entry" "$@"
 fi
