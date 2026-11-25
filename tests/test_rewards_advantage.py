@@ -55,8 +55,10 @@ def _obs(est, n=4, T=6, D=8):
 def test_hidden_value_gae_matches_loop():
     est = HiddenValue(kind="mlp", hidden=4, train="all", lam=0.9, steps=2, tokens=3)
     obs, mask = _obs(est)
-    V, r = obs["V"], torch.tensor([1.0, 0.0, 1.0, float("nan")])
-    A = est(r, 2, slice(0, 4), obs)
+    V = obs["V"]
+    r_all = torch.tensor([9.0, 9.0, 1.0, 0.0, 1.0, float("nan")])  # rows 2..5 are this process's
+    A = est(r_all, 2, slice(2, 6), obs)
+    r = r_all[2:]
     for i in range(3):
         L = int(mask[i].sum())
         ref, run = torch.zeros(L), 0.0

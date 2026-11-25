@@ -40,8 +40,10 @@ def test_launch_submits_logged(cfg_factory, fake_sbatch, monkeypatch):
     launch.main(["train", "exp=test-exp", "ablation=abl", f"output_root={cfg.output_root}", f"log_path={cfg.log_path}", "--gpus", "2"])
     (cmd,) = fake_sbatch
     assert "--gres=gpu:nvidia_h100_80gb_hbm3:2" in cmd and "--account=kempner_ydu_lab" in cmd
-    assert {"train", "ablation=abl", f"output_root={cfg.output_root}", f"log_path={cfg.log_path}", "exp=test-exp",
-            f"code={launch.paths.code_hash()}"} <= set(cmd)
+    i = next(k for k, a in enumerate(cmd) if a.endswith("run.sbatch"))
+    assert cmd[i + 1] == "train"  # run.sbatch reads its first argument as the entrypoint
+    assert {"ablation=abl", f"output_root={cfg.output_root}", f"log_path={cfg.log_path}", "exp=test-exp",
+            f"code={launch.paths.code_hash()}"} <= set(cmd[i + 2:])
 
 
 def test_launch_queues_from_env(cfg_factory, fake_sbatch, monkeypatch):

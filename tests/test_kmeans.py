@@ -101,9 +101,17 @@ def test_hidden_value_fixed_projection_without_dropout(tmp_path):
     est.head.proj.register_forward_hook(lambda m, i, o: modes.append(m.training))
     h, mask = torch.randn(4, 6, 8), torch.ones(4, 6, dtype=torch.long)
     obs = est.observe(h, mask, torch.zeros(4, 6, dtype=torch.long))
+    x = torch.randn(3, 8)
+    est.head.eval()
+    with torch.no_grad():
+        proj0, pred0 = est.head.proj(x).clone(), est.head(x).clone()
     est.train(True)
     est(torch.tensor([1.0, 0.0, 1.0, 0.0]), 2, slice(0, 4), obs)
-    assert modes and not any(modes)
+    est.head.eval()
+    with torch.no_grad():
+        proj1, pred1 = est.head.proj(x), est.head(x)
+    assert not any(modes)  # the projection never ran with dropout
+    assert torch.equal(proj0, proj1) and not torch.allclose(pred0, pred1)  # fixed projection, fitted readout
 
 
 def test_corr_and_calibration_error(tmp_path):

@@ -12,7 +12,7 @@ set -uo pipefail
 cd "$SLURM_SUBMIT_DIR"
 export UV_PROJECT_ENVIRONMENT=/n/netscratch/kempner_krajan_lab/Lab/kzheng/venvs/shape-rl-ssl-est UV_NO_CACHE=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
 SNAP=/n/netscratch/kempner_krajan_lab/Lab/kzheng/shape-rl/outputs/ssl-diag/anscat/code/$SLURM_JOB_ID
-[ -d "$SNAP" ] || { mkdir -p "$SNAP" && cp scripts/tmp_ssl-diag/*.py "$SNAP"/ && cp -r src "$SNAP"/src; }  # the code this job runs
+[ -d "$SNAP" ] || { mkdir -p "$SNAP" && find scripts/tmp_ssl-diag -maxdepth 1 -name '*.py' -exec cp -t "$SNAP" {} + && cp -r src "$SNAP"/src; }  # the code this job runs
 export PYTHONPATH=$SNAP/src
 pids=()
 for cmd in "$@"; do  # an argument may chain commands with " ;; ": they run one after another, the chains in parallel
