@@ -127,10 +127,12 @@ class Checkpoint(dict):
 
 
 def load_prompts(cfg) -> pd.DataFrame:
-    """Seeded shuffle of all train prompts, first num_prompts. Columns: prompt_id, source, suite, messages, answer, split."""
+    """Seeded shuffle of all train prompts, num_prompts of them after the first `offset` (a pilot's, say). Columns: prompt_id,
+    source, suite, messages, answer, split."""
     rows = [{"prompt_id": prompt_id(x["prompt"]), "source": name, "suite": x["suite"], "messages": x["prompt"], "answer": x["answer"]}
             for name, c in cfg.data.train.items() for x in instantiate(c)]
-    df = pd.DataFrame(rows).drop_duplicates("prompt_id").sample(frac=1.0, random_state=cfg.seed).head(cfg.rollout.num_prompts)
+    R = cfg.rollout
+    df = pd.DataFrame(rows).drop_duplicates("prompt_id").sample(frac=1.0, random_state=cfg.seed).iloc[R.offset: R.offset + R.num_prompts]
     df["split"] = [split_of(p, cfg.rollout.split) for p in df.prompt_id]
     return df.reset_index(drop=True)
 

@@ -109,17 +109,6 @@ class ZeroAdvantage(AdvantageEstimator):
         return torch.zeros_like(rewards_N[local])
 
 
-class GroupRelative(AdvantageEstimator):
-    """TRL's group-relative advantage (reference implementation for the hook checks)."""
-
-    def __init__(self, scale: str = "group"):
-        super().__init__()
-        self.scale = scale
-
-    def forward(self, rewards_N, G, local, obs):
-        return torch.nan_to_num(group_relative(rewards_N, G, self.scale), nan=0.0)[local]
-
-
 def mlp(d_in, d_hid, d_out):
     """The ssl.py head body (also used for the contrastive projection)."""
     return nn.Sequential(nn.Linear(d_in, d_hid), nn.GELU(), nn.Dropout(0.1), nn.Linear(d_hid, d_out))
@@ -244,6 +233,13 @@ class HiddenValue(AdvantageEstimator):
             A = torch.nan_to_num(group_relative(rewards_N, G, self.scale), nan=0.0)[local, None] + self.omega * A
         A = A * ok_n[:, None]
         self.metrics = {"V0_mean": float(V[:, 0].mean()), "abs_adv_mean": float((A.abs() * mask).sum() / mask.sum().clamp(min=1))}
+        # ssl-diag: the signed token-mean advantage (net push on the batch's own tokens) and the value and advantage at each
+        # row's last real token (the stop token of a finished response: A = r - V there)
+        n_real = mask.sum(1).long()
+        last, keep = (n_real - 1).clamp(min=0), ok_n & (n_real > 0)
+        at_last = lambda X: float(X[torch.arange(len(X), device=X.device), last][keep].mean()) if keep.any() else float("nan")
+        self.metrics.update(adv_mean=float((A * mask).sum() / mask.sum().clamp(min=1)), Vlast_mean=at_last(V),
+                            adv_last_mean=at_last(A))
         if self.training:
             self._update(obs["h_fit"], obs["fit_ok"] & ok_n[:, None], r_n.clamp(0, 1))
         return A

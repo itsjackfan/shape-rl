@@ -36,6 +36,13 @@ scripts/tmp_<exp>/    one-off scripts; delete once results are documented (ask f
 
 ## Idioms
 - Minimal code, Torch/HF idioms, no defensive checks, comment only non-obvious info.
+- Code structure (Kaden, 2026-11-24): run [`deslop-please`](https://github.com/deterministic-machines/deslop-please)'s lints to check for sloppy code structure; for Python use its port `pyslop` (`python ~/.claude/skills/pyslop/pyslop.py <paths> --unresolved`).
+  Errors it flags must be fixed from first principles, don't do mechanical moves to hide them.
+    - `module-cycle` & `tangle`: what is the intended layer of abstraction? Which module should be at which layer?
+    - `field-leak` & `shallow-module`: Why we have these fields/functions at all? What are the patterns of use? Can they be hidden behind a narrow interface? Don't fix each leak one at a time, fix them holistically, at root; no monkeypatching.
+    - Draw a diagram to help the user understand the before and proposed after structure.
+- Readability (Kaden, 2026-11-24): run `codehygiene` on touched files (`python ~/.claude/skills/codehygiene <files> --check --no-color`); fix genuine squiggles (>= 0.55) in at most two passes; skip openly where a fix would change behavior or fight the language.
+- Tests (Kaden, 2026-11-24): whenever tests change, apply `prune-tests`: keep only tests anchored to intended behavior (each fails on a regression, and only on one); no two tests guard the same behavior; no production code exists only for tests.
 - Tensor dims: Shazeer suffixes (`rewards_N`, `x_BLD`) with a one-docstring legend at the top of each file. Prefer einsum/einops.
 - Hot-swap by config, not flags: new estimator = subclass in `advantage.py` + `configs/objective/<name>.yaml`; new train set = function in `data.py` + `configs/data/train/<name>.yaml`; new benchmark = `configs/data/eval/<name>.yaml`; new model = `configs/model/<name>.yaml`.
 - All metrics go through `tracking.py`. Namespaces: `train/*`, `test/*`, `optim/*`, `progress/*`, `perf/*`, `policy/*` (ablation-specific). Don't invent new top-level namespaces.

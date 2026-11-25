@@ -9,6 +9,11 @@ max_prompt_len: 1024  # train prompts with a longer chat-templated prompt are dr
 budget:  # compute matching: model FLOPs of the training process (shape_rl.flops; logged as progress/flops)
   max_flops: null  # stop when the count reaches this; null = stop by train.max_steps / epochs only
   save_every_flops: null  # also save a checkpoint each time the count crosses a multiple of this (evals at equal FLOPs)
+diag:  # training diagnostics (shape_rl.diagnostics), every n-th optimizer step; 0 = off
+  repr_every: 0  # residual-stream and layer-write statistics of the policy's own rollouts (policy/repr/*)
+  optim_every: 0  # per-layer gradient norms, update sizes and update cosines (optim/*)
+  samples_every: 0  # write the step's prompts, completions, rewards and advantages to <run dir>/samples/
+  adv_every: 0  # advantage by position in the response, its coupling to length, Cov(log pi, A) (policy/adv/*)
 
 # Passed to trl.GRPOConfig (model.trl < train < objective.trl).
 train:

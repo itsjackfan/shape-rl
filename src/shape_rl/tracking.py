@@ -19,6 +19,8 @@ SCORE = ("loss", "reward", "reward_std", "mean_score")
 def rename(key: str) -> str:
     if key in FIXED:
         return FIXED[key]
+    if key.startswith("optim/"):  # per-layer optimizer diagnostics (shape_rl.diagnostics)
+        return key
     split = "test" if key.startswith("eval_") else "train"
     key = key.removeprefix("eval_")
     if key in SCORE or key.endswith("/mean_score") or key.startswith("rewards/"):

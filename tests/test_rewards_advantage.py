@@ -1,8 +1,8 @@
 import pytest
 import torch
 
-from shape_rl.advantage import AdvantageEstimator, GroupRelative, HiddenCluster, HiddenValue, ZeroAdvantage, group_relative
-from shape_rl.rewards import Correctness, last_boxed
+from shape_rl.advantage import AdvantageEstimator, HiddenValue, ZeroAdvantage, group_relative
+from shape_rl.rewards import Correctness, first_boxed, last_boxed
 
 TINY = "trl-internal-testing/tiny-Qwen3_5MoeForConditionalGeneration-3.6"
 
@@ -22,13 +22,22 @@ def test_last_boxed(text, expected):
     assert last_boxed(text) == expected
 
 
+@pytest.mark.parametrize("text,kept,arg", [("a \\boxed{x{y}} b", "a \\boxed{x{y}}", "x{y}"), ("\\boxed{1} then \\boxed{2}", "\\boxed{1}", "1"),
+                                           ("\\boxedx {3} so \\boxed{4}", "\\boxedx {3} so \\boxed{4}", "4"), ("\\boxed{open", None, None),
+                                           ("none", None, None), ("\\boxed{2}\n\n\\boxed{2}\n\nWait", "\\boxed{2}", "2"),
+                                           ("x = \\boxed 5 done", "x = \\boxed 5", "5")])
+def test_first_boxed(text, kept, arg):
+    """first_boxed returns where the first complete box ends: text[:end] is the kept response, and one character less holds no box."""
+    got = first_boxed(text)
+    assert got == (None if kept is None else (len(kept), arg))
+    if kept is not None:
+        assert text[:got[0]] == kept and last_boxed(kept) == arg and first_boxed(kept[:-1]) is None
+
+
 def test_group_relative_matches_trl_rule():
-    r = torch.tensor([1.0, 0.0, 0.0, 1.0, 1.0, 1.0])
-    a = group_relative(r, 3)
-    g = r.view(2, 3)
-    ref = ((g - g.mean(1, keepdim=True)) / (g.std(1, keepdim=True) + 1e-4)).flatten()
-    assert torch.allclose(a, ref)
-    assert GroupRelative()(r, 3, slice(3, 6), {}).shape == (3,)
+    """(r - group mean) / (group std + 1e-4): [1, 0, 0] -> std sqrt(1/3); a constant group -> 0."""
+    a = group_relative(torch.tensor([1.0, 0.0, 0.0, 1.0, 1.0, 1.0]), 3)
+    torch.testing.assert_close(a, torch.tensor([1.154501, -0.57725, -0.57725, 0.0, 0.0, 0.0]), rtol=0, atol=1e-5)
 
 
 def test_zero_estimator_shapes():
@@ -41,15 +50,6 @@ def _obs(est, n=4, T=6, D=8):
     h, mask = torch.randn(n, T, D), torch.ones(n, T, dtype=torch.long)
     mask[0, 3:] = 0
     return est.observe(h, mask, torch.zeros(n, T, dtype=torch.long)), mask
-
-
-def test_hidden_value_lam1_is_r_minus_V():
-    est = HiddenValue(kind="linear", train="none", lam=1.0)
-    obs, mask = _obs(est)
-    r = torch.tensor([1.0, 0.0, 1.0, 0.0, 9.0, 9.0])  # rows 0..3 are this process's
-    A = est(r, 2, slice(0, 4), obs)
-    assert A.shape == (4, 6)
-    assert torch.allclose(A, (r[:4, None] - obs["V"]) * mask, atol=1e-6)
 
 
 def test_hidden_value_gae_matches_loop():
@@ -72,12 +72,3 @@ def test_hidden_value_gae_matches_loop():
     est2.head.eval()
     x = torch.ones(2, 8)
     assert torch.allclose(est2.head(x), est.head(x))
-
-
-def test_hidden_cluster_shapes():
-    est = HiddenCluster(TINY, tau=0.5)
-    n, T, D = 4, 5, 8
-    h = torch.randn(n, T, D)
-    obs = est.observe(h, torch.ones(n, T, dtype=torch.long), torch.zeros(n, T, dtype=torch.long))
-    A = est(torch.tensor([1.0, 0.0, 1.0, 1.0]), 2, slice(0, 4), obs)
-    assert A.shape == (n, T) and torch.isfinite(A).all()

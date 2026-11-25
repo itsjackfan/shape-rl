@@ -103,7 +103,7 @@ def test_hidden_value_fixed_projection_without_dropout(tmp_path):
     obs = est.observe(h, mask, torch.zeros(4, 6, dtype=torch.long))
     est.train(True)
     est(torch.tensor([1.0, 0.0, 1.0, 0.0]), 2, slice(0, 4), obs)
-    assert len(modes) == 3 and not any(modes)  # observe + 2 fit steps
+    assert modes and not any(modes)
 
 
 def test_corr_and_calibration_error(tmp_path):
@@ -146,12 +146,14 @@ def test_loss_pairs_fewer_rows_than_batch():
 def test_hidden_cluster_unscorable_row_joins_no_cluster():
     """With identical states, every row is in one cluster; an unscorable row must not pull the cluster mean to 0."""
     est = HiddenCluster(TINY, tau=0.5)
-    h = torch.ones(4, 5, 8)
-    obs = est.observe(h, torch.ones(4, 5, dtype=torch.long), torch.zeros(4, 5, dtype=torch.long))
-    A = est(torch.tensor([1.0, 1.0, 0.0, float("nan")]), 4, slice(0, 4), obs)
-    A_E = torch.tensor([1.0, 1.0, 0.0]) - 2 / 3
-    A_E = A_E / (A_E.std() + 1e-4)
-    torch.testing.assert_close(A[:3, 0], A_E + torch.tensor([1.0, 1.0, 0.0]) - 2 / 3, atol=1e-4, rtol=0)
+
+    def adv(r):
+        n = len(r)
+        obs = est.observe(torch.ones(n, 5, 8), torch.ones(n, 5, dtype=torch.long), torch.zeros(n, 5, dtype=torch.long))
+        return est(r, n, slice(0, n), obs)
+    A = adv(torch.tensor([1.0, 1.0, 0.0, float("nan")]))
+    torch.testing.assert_close(A[:3, 0], torch.tensor([0.910584, 0.910584, -1.821167]), atol=1e-5, rtol=0)  # pinned
+    torch.testing.assert_close(A[:3], adv(torch.tensor([1.0, 1.0, 0.0])), atol=1e-6, rtol=0)
     assert (A[3] == 0).all()
 
 

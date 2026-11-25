@@ -6,13 +6,10 @@ from functools import lru_cache
 from math_verify import parse, verify
 
 
-def last_boxed(text: str) -> str | None:
-    """Argument of the last \\boxed: the brace-matched {...} group, or for `\\boxed 5` (no brace) the next run of characters
-    up to white space or `$`, without trailing `.,;`. None if there is no \\boxed, the group is not closed or `\\boxed`
-    is part of a longer macro name."""
-    i = text.rfind("\\boxed")
-    if i < 0:
-        return None
+def _boxed_at(text: str, i: int) -> tuple[int, str] | None:
+    """(end index, argument) of the \\boxed that starts at text[i]: the brace-matched {...} group, or for `\\boxed 5` (no
+    brace) the next run of characters up to white space or `$`, without trailing `.,;`. None if the group is not closed,
+    there is no argument, or `\\boxed` is part of a longer macro name."""
     j = i + len("\\boxed")
     if text[j:j + 1].isalpha():
         return None
@@ -22,12 +19,32 @@ def last_boxed(text: str) -> str | None:
         for e in range(k, len(text)):
             depth += {"{": 1, "}": -1}.get(text[e], 0)
             if depth == 0:
-                return text[k + 1:e]
+                return e + 1, text[k + 1:e]
         return None
     if k == j:  # `\boxed` followed by a non-space, non-brace character (for example `\boxed}`): no argument
         return None
     arg = re.match(r"[^\s$]*", text[k:]).group(0).rstrip(".,;")
-    return arg or None
+    return (k + len(arg), arg) if arg else None
+
+
+def last_boxed(text: str) -> str | None:
+    """Argument of the last \\boxed (forms: see _boxed_at). None if there is no \\boxed or the last one has no argument."""
+    i = text.rfind("\\boxed")
+    b = _boxed_at(text, i) if i >= 0 else None
+    return b[1] if b else None
+
+
+def first_boxed(text: str) -> tuple[int, str] | None:
+    """(end index, argument) of the first complete \\boxed answer in text, or None. The first-answer rule (project decision,
+    2026-11-11): a response ends at its first boxed answer and that answer is graded, because the model often keeps
+    writing after it and sometimes repeats the box up to the token cap."""
+    i = text.find("\\boxed")
+    while i >= 0:
+        b = _boxed_at(text, i)
+        if b:
+            return b
+        i = text.find("\\boxed", i + 1)
+    return None
 
 
 @lru_cache(maxsize=1 << 16)

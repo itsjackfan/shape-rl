@@ -51,7 +51,7 @@ def scalar_feats(idx, S):
 
 def fit_head(x_tr, y_tr, w_tr, x_va, y_va, w_va, E, hidden):
     """Weighted BCE on soft labels; linear if hidden == 0 else 1-hidden-layer MLP; early stop on val loss. E = estimator.head."""
-    net = (nn.Linear(x_tr.shape[1], 1) if hidden == 0 else mlp(x_tr.shape[1], hidden, 1)).to(DEV)
+    net = (nn.Linear(x_tr.shape[1], 1) if hidden == 0 else mlp(x_tr.shape[1], hidden, 1)).to(x_tr.device)
     with torch.no_grad():  # start at the train base rate
         (net if hidden == 0 else net[-1]).bias.fill_(torch.logit(((y_tr * w_tr).sum() / w_tr.sum()).clamp(1e-3, 1 - 1e-3)).item())
     opt = torch.optim.AdamW(net.parameters(), lr=E.lr, weight_decay=E.weight_decay)
@@ -60,7 +60,7 @@ def fit_head(x_tr, y_tr, w_tr, x_va, y_va, w_va, E, hidden):
     start = {k: t.clone() for k, t in net.state_dict().items()}
     for _ in range(E.max_epochs):
         net.train()
-        for b in torch.randperm(len(x_tr), device=DEV).split(E.batch):
+        for b in torch.randperm(len(x_tr), device=x_tr.device).split(E.batch):
             opt.zero_grad()
             loss(x_tr[b], y_tr[b], w_tr[b]).backward()
             opt.step()

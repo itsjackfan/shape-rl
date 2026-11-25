@@ -7,11 +7,13 @@ TINY = "trl-internal-testing/tiny-Qwen3_5MoeForConditionalGeneration-3.6"
 
 
 def test_flop_model_counts():
+    """Config facts of the tiny model; per-sequence costs add up; an empty sequence costs 0; attention makes cost
+    superlinear in length."""
     fm = FlopModel(TINY)
     assert fm.F == 1 and fm.A == 4 * 256 and fm.P > 0
-    L = torch.tensor([3, 5])
-    assert fm.forward(L) == sum(2 * fm.P * x + 2 * fm.F * fm.A * x * (x + 1) for x in (3, 5))
-    assert fm.forward(torch.tensor([0])) == 0
+    f = lambda *L: fm.forward(torch.tensor(L))
+    assert f(3) == 26_093_088 and f(5) == 43_508_960  # pinned: the tiny model's parameter and attention counts
+    assert f(3, 5) == f(3) + f(5) and f(0) == 0 and f(10) > 2 * f(5)
 
 
 def test_flop_model_under_zero3():

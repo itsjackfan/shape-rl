@@ -4,7 +4,7 @@ import pandas as pd
 import pytest
 
 from shape_rl import rollout
-from shape_rl.rewards import grade, last_boxed
+from shape_rl.rewards import grade
 
 RAW = {
     "openai/gsm8k": {"question": ["1+1?", "2+2?", "3-1?"], "answer": ["so #### 2", "so #### 4", "so #### 2"]},
@@ -12,10 +12,7 @@ RAW = {
 }
 
 
-def test_last_boxed_and_grade():
-    assert last_boxed("a \\boxed{\\frac{1}{2}} b \\boxed{3}") == "3"
-    assert last_boxed("x \\boxed{\\frac{a}{b}}") == "\\frac{a}{b}"
-    assert last_boxed("the answer is 7") is None
+def test_grade():
     assert grade("so \\boxed{7}", True, "7") == 1
     assert grade("so \\boxed{8}", True, "7") == 0
     assert grade("the answer is 7", True, "7") == 0  # finished but unboxed: a failure

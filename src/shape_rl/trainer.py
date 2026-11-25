@@ -15,6 +15,7 @@ from transformers.trainer_utils import PREFIX_CHECKPOINT_DIR
 from trl import GRPOTrainer
 from trl.models.utils import disable_gradient_checkpointing
 
+from shape_rl.diagnostics import LayerStats, OptimStats, adv_profile
 from shape_rl.flops import FlopModel
 from shape_rl.hidden import final_norm
 
@@ -55,13 +56,54 @@ class FlopBudget(TrainerCallback):
         return control
 
 
+class OptimDiag(TrainerCallback):
+    """diag.optim_every: OptimStats around every n-th optimizer step. With DeepSpeed, accelerate runs the engine's step
+    inside backward at the accumulation boundary, so the engine's step is wrapped; otherwise the step callbacks are used."""
+
+    def __init__(self, trainer, every):
+        self.t, self.every, self.stats = trainer, every, None
+
+    def _due(self):
+        return self.t.state.global_step % self.every == 0
+
+    def _after(self):
+        t = self.t
+        for k, v in self.stats.after(t._reduce_sum, t.accelerator.device).items():
+            t._metrics["train"][f"optim/{k}"].append(v)
+
+    def on_train_begin(self, args, state, control, **kwargs):
+        self.stats = OptimStats(self.t.accelerator.unwrap_model(self.t.model))
+        if self.t.is_deepspeed_enabled:
+            eng, orig = self.t.model_wrapped, self.t.model_wrapped.step
+
+            def step(*a, **k):
+                due = self._due() and eng.is_gradient_accumulation_boundary()
+                if due:
+                    self.stats.before()
+                res = orig(*a, **k)
+                if due:
+                    self._after()
+                return res
+
+            eng.step = step
+
+    def on_pre_optimizer_step(self, args, state, control, **kwargs):
+        if not self.t.is_deepspeed_enabled and self._due():
+            self.stats.before()
+
+    def on_optimizer_step(self, args, state, control, **kwargs):
+        if not self.t.is_deepspeed_enabled and self._due():
+            self._after()
+
+
 class ShapeTrainer(GRPOTrainer):
     """State passed between TRL's methods within one generation round (TRL calls them in this order):
     _scoring (True during _score_round: scoring forwards are counted, not training forwards), _n_scoring (their number),
-    _capture (estimator.observe results of each sub-batch, or None), _rewards_NF and _gen_lengths_n (from _calculate_rewards).
+    _capture (estimator.observe results of each sub-batch, or None), _rewards_NF and _gen_lengths_n (from _calculate_rewards),
+    _repr_pending (diag.repr_every: hook LayerStats into the round's first scoring call), _repr_collect (finalize them).
     Totals that a checkpoint keeps: flops_total, flops_saved_mark."""
 
-    def __init__(self, *args, estimator=None, dynamic_sampling=None, budget=None, **kwargs):
+    def __init__(self, *args, estimator=None, dynamic_sampling=None, budget=None, diag=None, **kwargs):
         super().__init__(*args, **kwargs)
         self.estimator, self.dynamic_sampling = estimator, dynamic_sampling
         assert not (estimator is not None and dynamic_sampling), "dynamic sampling is a DAPO (group-relative) option"
@@ -72,16 +114,29 @@ class ShapeTrainer(GRPOTrainer):
         self._capture, self._scoring, self._n_scoring = None, False, 0
         budget = budget or {}
         self.add_callback(FlopBudget(self, budget.get("max_flops"), budget.get("save_every_flops")))
+        self.diag = dict(diag or {})
+        self._layer_stats, self._repr_pending, self._repr_collect = None, False, False
+        if self.diag.get("repr_every"):
+            m = self.accelerator.unwrap_model(self.model)
+            self._layer_stats = LayerStats(m.get_decoder().layers, getattr(m.config, "text_config", m.config).hidden_size,
+                                           seed=self.args.seed)
+        if self.diag.get("optim_every"):
+            self.add_callback(OptimDiag(self, self.diag["optim_every"]))
+
+    def _reduce_sum(self, t):
+        return self.accelerator.reduce(t, reduction="sum")
 
     # ---- FLOPs: scoring forwards (old logps, reference) are counted where they run; generation and training per batch
 
     def _get_per_token_logps_and_entropies(self, model, input_ids, attention_mask, logits_to_keep, batch_size=None, **kw):
         if self._scoring:  # training forwards are counted in _count_batch
             self._n_scoring += 1
-        if not self._scoring or self._capture is None or model is not self.model:
+        own = self._scoring and model is self.model
+        capture, layer_stats = own and self._capture is not None, own and self._repr_pending
+        if not (capture or layer_stats):
             return super()._get_per_token_logps_and_entropies(model, input_ids, attention_mask, logits_to_keep, batch_size, **kw)
         # hidden-state capture: each sub-batch forward hits the hook once, rows in order
-        P, rows = input_ids.shape[1] - logits_to_keep, [0]
+        P, rows, handles = input_ids.shape[1] - logits_to_keep, [0], []
 
         def hook(module, args, out):
             b = out.shape[0]
@@ -90,12 +145,17 @@ class ShapeTrainer(GRPOTrainer):
                                                         attention_mask[r, P:], input_ids[r, P:]))
             rows[0] += b
 
-        handle = final_norm(self.accelerator.unwrap_model(self.model)).register_forward_hook(hook)
+        if capture:
+            handles.append(final_norm(self.accelerator.unwrap_model(self.model)).register_forward_hook(hook))
+        if layer_stats:
+            handles += self._layer_stats.attach(attention_mask, P)
+            self._repr_pending, self._repr_collect = False, True
         try:
             res = super()._get_per_token_logps_and_entropies(model, input_ids, attention_mask, logits_to_keep, batch_size, **kw)
         finally:
-            handle.remove()
-        assert rows[0] == len(input_ids), (rows[0], len(input_ids))
+            for h in handles:
+                h.remove()
+        assert not capture or rows[0] == len(input_ids), (rows[0], len(input_ids))
         return res
 
     def _calculate_rewards(self, inputs, prompts, completions, completion_ids_list):
@@ -107,6 +167,8 @@ class ShapeTrainer(GRPOTrainer):
         """One TRL generation + scoring round, with state capture and FLOP counts. -> (output, rewards_N, correct_N)."""
         needs = self.estimator is not None and self.estimator.needs_states
         self._capture, self._scoring, self._n_scoring = ([] if needs else None), True, 0
+        every = self.diag.get("repr_every")
+        self._repr_pending = bool(every) and self.model.training and not self._repr_collect and self.state.global_step % every == 0
         try:
             out = super()._generate_and_score_completions(inputs)
             if needs and not self._capture:  # no scoring forward ran (no vLLM IS correction): run one for the states
@@ -143,8 +205,15 @@ class ShapeTrainer(GRPOTrainer):
         self._log_scores(mode, inputs, correct_N)  # the sampled prompts, before any filter
         if self.dynamic_sampling and mode == "train":
             out, correct_N = self._dynamic_sample(inputs, out, rewards_N, correct_N)
+        if self._repr_collect:  # same on every process: the step decides
+            self._repr_pending = self._repr_collect = False
+            for k, v in self._layer_stats.finalize(self._reduce_sum, self.accelerator.device).items():
+                self._metrics[mode][f"repr/{k}"].append(v)
         if self.estimator is not None:
             out["advantages"] = self._estimate(mode, out, rewards_N)
+        every = self.diag.get("adv_every")
+        if mode == "train" and every and self.state.global_step % every == 0:
+            self._log_adv_profile(out, correct_N)
         if mode == "train":
             self._count_batch(out)
             self._metrics[mode]["flops"] = [self.flops_total]
@@ -153,6 +222,35 @@ class ShapeTrainer(GRPOTrainer):
             if self.estimator is not None:
                 self.estimator.flops = 0.0
         return out
+
+    def log(self, logs, start_time=None):
+        """diag.samples_every: also write the last generation batch (prompts, completions, rewards, the advantages used)
+        to <run dir>/samples/step_<global step>.jsonl."""
+        every = self.diag.get("samples_every")
+        if every and self.model.training and self.state.global_step % every == 0 and self.accelerator.is_main_process \
+                and len(self._logs["prompt"]):
+            d = Path(self.args.output_dir) / "samples"
+            d.mkdir(exist_ok=True)
+            L = self._logs
+            rows = [{"step": self.state.global_step, "prompt": p, "completion": c, "advantage": a,
+                     **{k: v[i] for k, v in L["rewards"].items()}}
+                    for i, (p, c, a) in enumerate(zip(L["prompt"], L["completion"], L["advantages"]))]
+            with open(d / f"step_{self.state.global_step:05d}.jsonl", "w") as f:
+                f.writelines(json.dumps(r) + "\n" for r in rows)
+        super().log(logs, start_time)
+
+    ADV_KEYS = ("pos0", "pos1", "pos2", "pos3", "pos4", "len_corr/solved", "len_corr/failed", "logp_cov")
+
+    def _log_adv_profile(self, out, correct_N):
+        """diag.adv_every: diagnostics.adv_profile of the advantages used, averaged over processes (NaN-aware; the same
+        keys on every process, so the gather lines up)."""
+        n, p = len(out["advantages"]), self.accelerator.process_index
+        prof = adv_profile(out["advantages"], out["completion_mask"], correct_N[p * n:(p + 1) * n],
+                           out.get("old_per_token_logps"))
+        v = torch.tensor([prof.get(k, float("nan")) for k in self.ADV_KEYS], device=self.accelerator.device)
+        g = self.accelerator.gather(v[None]).view(-1, len(self.ADV_KEYS))
+        for k, x in zip(self.ADV_KEYS, g.nanmean(0).tolist()):
+            self._metrics["train"][f"adv/{k}"].append(x)
 
     def _log_scores(self, mode, inputs, correct_N):
         suites = gather_object([x["suite"] for x in inputs])

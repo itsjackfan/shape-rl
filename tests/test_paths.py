@@ -46,6 +46,7 @@ def test_exp_name_from_gitinfo(tmp_path, monkeypatch):
 
 
 def test_job_dir_resumes_on_requeue(tmp_path, monkeypatch):
+    monkeypatch.delenv("SLURM_RESTART_COUNT", raising=False)
     d = paths.job_dir(tmp_path / "abl")
     assert d.is_dir()
     with pytest.raises(FileExistsError):
