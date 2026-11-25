@@ -24,7 +24,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-cluster = ["vllm", "deepspeed"]
+cluster = ["vllm", "deepspeed", "flash-linear-attention"]  # fla: Triton gated-delta-rule kernels for the HF Qwen3.5 forward (belief, attr)
 
 [dependency-groups]
 dev = ["pytest>=8"]
