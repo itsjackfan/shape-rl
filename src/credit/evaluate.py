@@ -4,7 +4,6 @@ Dimensions: N points, S spans, P problems, R bootstrap resamples,
 A answered references, C candidate answers, D hidden features, Q coefficients.
 """
 import argparse
-import glob
 import json
 import os
 from pathlib import Path
@@ -15,6 +14,7 @@ import pandas as pd
 import torch
 from scipy.stats import spearmanr
 
+from . import kernels
 from .data import comp_points, score_points, tasks
 from .estimator import Readout
 
@@ -88,10 +88,10 @@ def score(which, folder, readout0, ck, out_json):
     """Score saved extraction states; input folder and output path are independent."""
     readout = torch.load(readout0, weights_only=False)
     checkpoint = torch.load(ck, weights_only=False, map_location="cpu")
-    shards = [
-        np.load(file, allow_pickle=True)
-        for file in sorted(glob.glob(str(Path(folder) / f"states_{which}_*.npz")))
-    ]
+    shards = [np.load(path, allow_pickle=True) for _, path in _shards(folder, which)]
+    computed_with = {str(z["kernels"]) if "kernels" in z.files else "unrecorded" for z in shards}
+    if len(computed_with) > 1:
+        raise ValueError(f"{folder}: shards computed with different kernels {sorted(computed_with)}")
     states = {
         k: np.concatenate([z[k] for z in shards])
         for k in ("keys", "ts", "on", "off", "akeys_p", "akeys_g", "aon", "aoff")
@@ -109,6 +109,12 @@ def score(which, folder, readout0, ck, out_json):
     )
     out = _summary(points, values, which)
     Path(out_json).write_text(json.dumps(out, indent=1))
+
+
+def _shards(folder, which):
+    """(rank, path) of every shard named states_<set>_<rank>.npz, in path order; other files are ignored."""
+    found = [(path.stem.rsplit("_", 1)[1], path) for path in sorted(Path(folder).glob(f"states_{which}_*.npz"))]
+    return [(int(rank), path) for rank, path in found if rank.isdigit()]
 
 
 def _values(points, meta, states, readout, checkpoint, which):
@@ -452,18 +458,20 @@ def _extract_rows(encoder, requests, placements, references):
 
 @torch.no_grad()
 def extract(which, checkpoint, folder, problems=None, limit=None):
-    """Write one legacy-compatible shard per rank. Both reads use the same token boundaries.
-    Refuses a folder that already holds shards of this set: score would read them together with the new ones.
-    Every rank checks before the process group forms, so no rank has written yet."""
+    """Write one legacy-compatible shard per rank, with the kernels' fingerprint. Both reads use the same token
+    boundaries. Each rank overwrites its own shard, so a requeued job reruns cleanly; shards of a run with more ranks
+    would survive and score would read them with this run's, so their presence stops the run before any rank writes."""
     from .encoder import Encoder
     import torch.distributed as dist
 
     folder = Path(folder)
-    if earlier := sorted(folder.glob(f"states_{which}_*.npz")):
-        raise FileExistsError(f"{folder} already holds {len(earlier)} {which} shards from an earlier extraction")
+    count = int(os.environ.get("WORLD_SIZE", "1"))
+    stale = [path for rank, path in _shards(folder, which) if rank >= count]
+    if stale:
+        raise FileExistsError(f"{folder} holds {len(stale)} {which} shards of a run with more than {count} ranks")
     local = int(os.environ.get("LOCAL_RANK", "0"))
     torch.cuda.set_device(local)
-    distributed = int(os.environ.get("WORLD_SIZE", "1")) > 1
+    distributed = count > 1
     if distributed:
         dist.init_process_group("nccl")
     rank, world = (dist.get_rank(), dist.get_world_size()) if distributed else (0, 1)
@@ -489,9 +497,10 @@ def extract(which, checkpoint, folder, problems=None, limit=None):
     def matrix(rows):
         return np.asarray(rows, dtype=np.float32).reshape(-1, width)
 
+    kernels.verify()
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / f"states_{which}_{rank}.npz"
-    np.savez(path, keys=np.array([k for k, _ in keys], dtype=object),
+    np.savez(path, kernels=np.array(kernels.fingerprint()), keys=np.array([k for k, _ in keys], dtype=object),
              ts=np.array([t for _, t in keys], dtype=int), on=matrix(on), off=matrix(off),
              akeys_p=np.array([p for p, _ in anchors], dtype=object),
              akeys_g=np.array([g for _, g in anchors], dtype=int), aon=matrix(aon), aoff=matrix(aoff))

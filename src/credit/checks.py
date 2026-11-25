@@ -2,7 +2,6 @@
 import argparse
 import json
 import math
-import os
 from pathlib import Path
 import resource
 import time
@@ -11,6 +10,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from . import kernels
 from .data import load_tries, pool
 
 
@@ -113,13 +113,18 @@ class _Diagnostic:
 
 
 def _tag(args):
-    return f"{'fp32' if args.check_fp32 else 'bf16'}_{'fla' if os.environ.get('FLA_DIR') else 'torch'}"
+    return f"{'fp32' if args.check_fp32 else 'bf16'}_{'fla' if kernels.FAST else 'torch'}"
 
 
-def _write_json(args, name, value):
+def _write(args, name, value):
+    """JSON for .json names, torch.save otherwise; only after every fast kernel used the fixed table."""
+    kernels.verify()
     path = Path(args.out)
     path.mkdir(parents=True, exist_ok=True)
-    (path / name).write_text(json.dumps(value, indent=1))
+    if name.endswith('.json'):
+        (path / name).write_text(json.dumps(value, indent=1))
+    else:
+        torch.save(value, path / name)
 
 
 def _relative(x_P, y_P):
@@ -146,8 +151,7 @@ def _long_check(diag):
         norms = {name: float(value.norm()) for name, value in output[end].items()}
         print(f"[gradcheck] long try {output['try']} cut at {end}: norms {norms}", flush=True)
 
-    Path(args.out).mkdir(parents=True, exist_ok=True)
-    torch.save(output, Path(args.out) / f'long_{_tag(args)}.pt')
+    _write(args, f'long_{_tag(args)}.pt', output)
 
 
 def _chunk_checks(diag, rows, tries):
@@ -207,9 +211,9 @@ def mode_gradcheck(args):
     print(f"[gradcheck] loss {result['loss']}; {result['seconds, peak GB']}", flush=True)
     tag = f'{_tag(args)}_p{args.stream_prompt}c{args.stream_cue}_pick{args.check_pick}'
     tag += '_chunked' if args.check_chunked else ''
-    _write_json(args, f'gradcheck_{tag}.json', result)
-    torch.save({'two-sweep': {k: v.cpu() for k, v in two.items()},
-                'single-graph': {k: v.cpu() for k, v in one.items()}}, Path(args.out) / f'grads_{tag}.pt')
+    _write(args, f'gradcheck_{tag}.json', result)
+    _write(args, f'grads_{tag}.pt', {'two-sweep': {k: v.cpu() for k, v in two.items()},
+                                     'single-graph': {k: v.cpu() for k, v in one.items()}})
 
 
 def mode_profile(args):
@@ -231,7 +235,7 @@ def mode_profile(args):
         print(f"[profile] {'warm-up ' if n == 0 else ''}{json.dumps(row)}", flush=True)
         if n:
             output.append(row)
-    _write_json(args, f"profile{'_fp32' if args.check_fp32 else ''}.json", output)
+    _write(args, f"profile{'_fp32' if args.check_fp32 else ''}.json", output)
 
 
 def _memory_candidates(diag):
@@ -266,7 +270,7 @@ def mode_memory(args):
                'host GB': round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**20, 1)}
         print(f'[memory] {json.dumps(row)}', flush=True)
         output.append(row)
-    _write_json(args, f"memory{'_fp32' if args.check_fp32 else ''}.json", output)
+    _write(args, f"memory{'_fp32' if args.check_fp32 else ''}.json", output)
 
 
 def mode_precision(args):
@@ -287,8 +291,7 @@ def mode_precision(args):
         print(f'[precision] problem {diag.prompt_for(code)}: text {diag.sizes[code]} tokens, '
               f'longest try {longest}, {time.time() - start:.1f} s', flush=True)
 
-    Path(args.out).mkdir(parents=True, exist_ok=True)
-    torch.save(output, Path(args.out) / f'precision_{_tag(args)}.pt')
+    _write(args, f'precision_{_tag(args)}.pt', output)
 
 
 def main():

@@ -1,0 +1,38 @@
+{
+ "autotune_entries": {
+  "b8ad883ca697c639edd1c72d880a3576": {
+   "autotune_key": [
+    32,
+    32,
+    128,
+    128,
+    64,
+    64,
+    64,
+    false,
+    "torch.bfloat16",
+    "torch.bfloat16",
+    "torch.bfloat16",
+    "torch.bfloat16",
+    "torch.bfloat16",
+    "torch.bfloat16",
+    "torch.float32"
+   ],
+   "best_timing": [
+    0.008704000152647495,
+    0.008576000109314919,
+    0.008895999751985073
+   ],
+   "config": {
+    "kwargs": {},
+    "maxnreg": null,
+    "num_ctas": 1,
+    "num_stages": 3,
+    "num_warps": 4
+   }
+  }
+ },
+ "default_config": null,
+ "kernel_name": "recompute_w_u_fwd_kernel",
+ "triton_version": "3.7.1"
+}

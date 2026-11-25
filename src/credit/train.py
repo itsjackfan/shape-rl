@@ -11,6 +11,7 @@ import numpy as np
 import torch
 import torch.distributed as dist
 
+from . import kernels
 from .data import pool, plant_marks, load_tries
 from .estimator import AuxPredictor, BINS, Pass, Readout
 
@@ -121,6 +122,9 @@ class _Checkpoint:
             return
         checkpoint = torch.load(path, weights_only=False, map_location=dev)
         self._check_arguments(checkpoint['args'])
+        if checkpoint.get('kernels', 'unrecorded') != kernels.fingerprint():
+            raise ValueError(f"checkpoint computed with kernels {checkpoint.get('kernels', 'unrecorded')}, "
+                             f"this run uses {kernels.fingerprint()}")
         self.encoder.load_state_dict(checkpoint)
         self.readout.load_coefficients(checkpoint['readout'])
         if self.aux is not None:
@@ -160,7 +164,7 @@ class _Checkpoint:
         if self.aux is not None:
             auxiliary = {key: value.detach().cpu() for key, value in self.aux.state_dict().items()}
         payload = {**self.encoder.state_dict(), 'readout': self.readout.coefficients().detach().cpu(),
-                   'aux': auxiliary, 'opt': self.step.state_dict(),
+                   'aux': auxiliary, 'opt': self.step.state_dict(), 'kernels': kernels.fingerprint(),
                    'state': self.state, 'args': vars(self.args)}
         tmp = path.with_suffix('.tmp')
         torch.save(payload, tmp)
@@ -180,6 +184,7 @@ class _Checkpoint:
             self.save(f'update_{update}.pt')
 
     def rolling(self):
+        kernels.verify()  # every rank, before rank 0 writes
         self.save('checkpoint.pt')
         if self.rank == 0:
             (self.out / 'log.json').write_text(json.dumps(self.state['log'], indent=1))
@@ -224,6 +229,7 @@ def _evaluate(ps, ro, ro0, order, checkpoint, encoder, marks, data, rank, world,
         for p in problems[rank::world]:
             passed = ps.run(p, ro_on=ro, ro_off=ro0 if need_off else None)
             records += [(p,) + row for row in passed.records]
+        kernels.verify()  # every rank, before rank 0 writes points or saves the best checkpoint
         gathered = [None] * world
         if world > 1:
             dist.all_gather_object(gathered, records)
@@ -308,12 +314,14 @@ def run(args, encoder=None, data=None, tries=None, readout_state=None):
     cuda = str(dev).startswith('cuda')
     if cuda:
         torch.cuda.reset_peak_memory_stats()
-    window = []
+    window, start = [], state['update']
     while state['update'] < order.max_updates:
         update = state['update']
         problem = order.problem(update, rank)
         started = time.time()
         result, gm, gs = step.step(ps, problem, order.norm, world)
+        if update == start:
+            kernels.verify()  # stop on the first update if a training kernel ran without a fixed setting
         if cuda:
             torch.cuda.synchronize()
         state['update'] = update + 1

@@ -1,10 +1,10 @@
 """Frozen text encoder and exact replay. B: batch, L: tokens, D: hidden width, R: rank."""
 import os
-import sys
 
 os.environ.setdefault('PYTORCH_CUDA_ALLOC_CONF', 'expandable_segments:True')
-if os.environ.get('FLA_DIR'):
-    sys.path.insert(0, os.environ['FLA_DIR'])
+from . import kernels  # noqa: E402
+
+kernels.setup()  # before transformers imports fla
 
 from functools import partial
 import math

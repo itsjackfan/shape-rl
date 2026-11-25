@@ -32,7 +32,8 @@ src/shape_rl/
 src/credit/           step-wise credit from answer geometry (ssl-diag): data.py tries, points, references; _cache.py functional
                       cache layers; encoder.py frozen model, cue and state-stream adapters, exact two-sweep backward; estimator.py
                       readout, losses, self-prediction target; train.py one loop for every arm; evaluate.py extract, score, pair;
-                      checks.py gradient, profile, memory and precision diagnostics
+                      checks.py gradient, profile, memory and precision diagnostics; kernels.py fast-kernel settings fixed
+                      by kernel_table/ (chosen by agreement with float32), verified before every save, fingerprint in outputs
 cluster/              launch.py (log gate, queue choice, sbatch), run.sbatch, zero3.yaml, setup.sh, hooks/post-commit
 tests/                shape + smoke tests (mocked hub/lm-eval; `-m slow` runs a tiny real GRPO step)
 scripts/tmp_<exp>/    one-off scripts; delete once results are documented (ask first)
