@@ -11,3 +11,4 @@ shard: 0  # this job's traces: traces[shard::num_shards]
 num_shards: 1
 rollout:
   max_prompt_len: 1100  # vLLM max_model_len = this + model.max_new_tokens + 1: room for the cue and generate.max_tokens
+  gpu_memory_utilization: 0.5  # the HF model of the teacher-forced probe shares the GPU

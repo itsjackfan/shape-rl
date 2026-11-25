@@ -73,5 +73,5 @@ def test_attr_generative_smoke(cfg_factory, monkeypatch):
                                          "attr.cue=null", "attr.generate.n=2", "attr.chunk_traces=1"])
     attr.run(cfg, engine=eng)
     df = pd.concat([pd.read_parquet(f) for f in sorted((attr.paths.run_dir(cfg) / "attr").glob("s000_c*.parquet"))], ignore_index=True)
-    assert df.p_correct.between(0, 1).all() and (df.starts.map(len) == 0).sum() == df.trace_id.nunique() >= 1
+    assert np.isfinite(df.b).all() and df.p_correct.between(0, 1).all() and (df.starts.map(len) == 0).sum() == df.trace_id.nunique() >= 1
     assert (df[df.answer == "2"].p_correct == 0.5).all()  # FakeEngine alternates "so \boxed{2}" / "{3}": graded by its own last box

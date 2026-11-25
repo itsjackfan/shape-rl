@@ -1,9 +1,9 @@
 """Counterfactual token attribution (spr). Per selected trace: P prompt tokens, response r_0..r_{T-1} cut before its final
 \\boxed (the trace minus its stated answer). Remove a set S of response positions (the tokens are deleted: the sequence gets
 shorter), append a cue that ends in \boxed{ (cue: null = the trace's own text from r_T up to its final \boxed{), and probe:
-  teacher-forced (generate.n = 0): b(S)  = sum log p(gold + "}" | prompt + r without S + cue)    (belief.gold_scores)
-                                   ent_gold(S) = mean entropy of pi at the gold tokens
-  generative (generate.n > 0):     p_correct(S) = mean grade of generate.n answers sampled after the cue (vLLM)
+  teacher-forced (always):      b(S)  = sum log p(gold + "}" | prompt + r without S + cue)    (belief.gold_scores)
+                                ent_gold(S) = mean entropy of pi at the gold tokens
+  generative (generate.n > 0):  p_correct(S) = mean grade of generate.n answers sampled after the cue (vLLM, same GPU)
 S = union of windows [start, start + size). One row per (trace, S); the reference S = {} has no windows.
 Token attribution (offline): phi_t = mean of b({}) - b(S) over the sets S that hold t (loo), or a regression of b(S) on the
 membership of S (shapley). Trace and anchor indexing as in belief.py (trace_id joins the two).
@@ -87,8 +87,8 @@ def generate_scores(eng, tok, prefixes, cues, golds, G) -> dict:
     return {"p_correct": np.array([acc[k] for k in range(len(prefixes))])}
 
 
-def chunk_rows(score, tok, traces: pd.DataFrame, A, make_sets, seed) -> pd.DataFrame:
-    """-> one row per (trace, removal set): starts, sizes + the probe's columns (score)."""
+def chunk_rows(scores, tok, traces: pd.DataFrame, A, make_sets, seed) -> pd.DataFrame:
+    """-> one row per (trace, removal set): starts, sizes + the columns of each probe in scores."""
     rows, prefixes, cues = [], [], []
     for tr in traces.itertuples():
         r_T = np.array(cut_before_box(tok, tr.ids), dtype=np.int64)
@@ -100,7 +100,9 @@ def chunk_rows(score, tok, traces: pd.DataFrame, A, make_sets, seed) -> pd.DataF
             prefixes.append(tr.prompt_ids + r_T[kept(len(r_T), starts, sizes)].tolist())
             cues.append(cue)
     df = pd.DataFrame(rows)
-    return df.assign(**score(tok, prefixes, cues, list(df.answer)))
+    for score in scores:
+        df = df.assign(**score(tok, prefixes, cues, list(df.answer)))
+    return df
 
 
 def run(cfg, engine=None):
@@ -111,17 +113,17 @@ def run(cfg, engine=None):
     (out / "attr").mkdir(parents=True, exist_ok=True)
     check_config(out, cfg)  # shards share one dir and its config (as belief.py)
     traces, make_sets = load_traces(cfg, A), instantiate(A.sets)
-    tok, device, score = AutoTokenizer.from_pretrained(cfg.model.path), "cuda" if torch.cuda.is_available() else "cpu", None
+    tok, device, scores = AutoTokenizer.from_pretrained(cfg.model.path), "cuda" if torch.cuda.is_available() else "cpu", None
     n_chunks = -(-len(traces) // A.chunk_traces)
     for c in range(n_chunks):
         f = out / "attr" / f"s{cfg.shard:03d}_c{c:03d}.parquet"
         if f.exists():
             continue
-        if score is None:
-            score = (partial(generate_scores, engine or Engine(cfg, stop_ids(tok, cfg.model.path)), G=A.generate) if A.generate.n else
-                     partial(logprob_scores, load_model(cfg.model.path).to(device), batch_tokens=A.batch_tokens, device=device))
+        if scores is None:  # vLLM first: it reserves rollout.gpu_memory_utilization of the GPU, the HF model takes the rest
+            scores = [partial(generate_scores, engine or Engine(cfg, stop_ids(tok, cfg.model.path)), G=A.generate)] if A.generate.n else []
+            scores.insert(0, partial(logprob_scores, load_model(cfg.model.path).to(device), batch_tokens=A.batch_tokens, device=device))
         t0 = time.time()
-        df = chunk_rows(score, tok, traces.iloc[c * A.chunk_traces:(c + 1) * A.chunk_traces], A, make_sets, cfg.seed)
+        df = chunk_rows(scores, tok, traces.iloc[c * A.chunk_traces:(c + 1) * A.chunk_traces], A, make_sets, cfg.seed)
         write(df, f)
         print(f"[attr] shard {cfg.shard} chunk {c + 1}/{n_chunks}: {len(df)} sets, {time.time() - t0:.0f}s", flush=True)
     (out / "attr" / f"s{cfg.shard:03d}.done").touch()
