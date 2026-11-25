@@ -27,3 +27,19 @@ TRAIN PIPELINE:
 
     - 2026-11-18 09:17 `s0-data`: train pipeline step 1
     - 2026-11-18 09:17 `s0-belief`: train pipeline step 2 based on hidden states + ablated auxiliary info/loss
+
+## spr (branch: spr)
+HYPOTHESIS: it is shown that models can effectively encode the predicted next state as a latent and project on that; we posit that you can tweak this objective to match the desired answer and use a signal within that latent (either how causal it is to the answer, how much it causes the reward to change when taken out of the sequence, etc.) as the causal signal.
+1. establish causal relationships between certain tokens and the answer
+2. take latent signals in those tokens to learn as positive pairs
+3. SPR: train an encoder to predict the advantage of future states (instead of just matching them)
+
+- 2026-11-24 16:43 `spr-attr-qwen`: in a similar vein to CS2420, break the sequence up into chunks of tokens and, for each chunk, sample removals to determine causal attributions and how they're related to attention scores, entropy of those tokens in the forward pass, entropy of an answer appended directly after those tokens, etc.
+    - ABL1 `spr-attr-entropy`: for each rollout, track baseline metrics of last-layer attention scores, entropy of the current tokens, logprobs of the gold answer appended directly after the last token, entropy of the gold answer appended directly after; no rollout chunking, etc.
+    - ABL2 `spr-chunkattr-counterfactual-loo`: starting from a gold rollout, move a sliding window indexed by size and start index across the sequence and see the changes in the answer-based metrics above (logprobs, entropy, and attention scores); each token has an attribution score that is the average of all of the different windows it's part of (e.g. each token with window length 3 should have 3 different scores unless they're on the end)
+    - ABL3 `spr-chunkattr-counterfactual-shapley`: same as `counterfactual-loo`, except with random Shapley-style random sampling across multiple randomly-indexed windows at once
+**GOAL: establish that there are causal relationships between certain tokens and answer correctness.** If causal relationships do exist, further work determining the direction of the relationship and better credit assignment can progress.
+
+- 2026-11-24 16:49 `spr-attr-qwen-activations`: use gradient attribution-style methods to train an encoder over weight-space activations, where the weights that are considered "positive" are picked out by gradient attribution over a certain percentage threshold
+    - ABL1 `spr-attr-qwen-act-naive`: present a set of questions and conduct rollouts / get teacher-forced cross-entropy scores compared against gold reasoning traces and answers; train an encoder on which activations, then based on the token activations, see if there are any patterns
+    *NOTE*: this is likely for later on, where once we have specific tokens that are important or not, we can use this as a learned latent space to classify; we first need to understand how to assign credit across tokens and estimate the value function a priori
