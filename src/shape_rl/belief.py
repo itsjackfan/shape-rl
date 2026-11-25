@@ -4,7 +4,7 @@ position. Two hops to test offline: lens -> success, and state -> lens.
 
 Indexing as in rollout.py: response tokens r_0..r_{T-1} follow the P prompt tokens; anchor t = response tokens in the prefix,
 its state h(s_t) is at absolute position P + t - 1 (the state that predicts r_t; t = 0: the prompt-only state).
-b_t = sum log p(gold tokens | prompt + r_<t + cue). Shapes: B batch, L padded length, D hidden, N anchor rows, F full-attention
+b_t = sum log p(gold tokens | prompt + r_<t + cue); ent_gold = mean entropy of pi at the gold tokens. Shapes: B batch, L padded length, D hidden, N anchor rows, F full-attention
 layers; h{layer}_w{w} = mean state over the last w response positions ending at P + t - 1 (t = 0: the prompt-only state).
 """
 import time
@@ -19,7 +19,7 @@ from safetensors.torch import save_file
 from shape_rl import paths
 from shape_rl.hidden import load_model, states_at, trace_pass
 from shape_rl.rewards import _match, grade
-from shape_rl.rollout import check_config, write
+from shape_rl.rollout import check_config, select_traces, write
 
 
 def split_cue(tok, cue: str, gold: str) -> tuple[list[int], list[int]]:
@@ -62,16 +62,24 @@ def padded(seqs, device):
 
 
 @torch.no_grad()
-def answer_logprob(model, ids_BL, mask_BL, n_B) -> tuple[torch.Tensor, torch.Tensor]:
-    """Score the last n_B[b] valid tokens of each row: b_B = sum log p(token | preceding tokens); h_cue_BD = the post-norm state
-    before the first scored token (its logits are the belief). -> ([B], [B, D])"""
+def gold_scores(model, ids_BL, mask_BL, n_B) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Score the last n_B[b] valid tokens of each row -> log p(token | preceding tokens) [B, P], the entropy of pi before each
+    scored token [B, P] (both 0 past n_B[b]), and the post-norm state before the first scored token [B, D] (its logits are the belief)."""
     L_B, off = mask_BL.sum(1), torch.arange(int(n_B.max()), device=ids_BL.device)
     pos_BP = ((L_B - n_B - 1)[:, None] + off).clamp(0, ids_BL.shape[1] - 1)
     x_BPD = states_at(model, ids_BL, mask_BL, pos_BP)
     lp_BPV = torch.log_softmax(model.lm_head(x_BPD).float(), -1)
     tgt_BP = ids_BL.gather(1, (pos_BP + 1).clamp(max=ids_BL.shape[1] - 1))
-    lp_BP = lp_BPV.gather(-1, tgt_BP[..., None])[..., 0] * (off[None] < n_B[:, None])
-    return lp_BP.sum(1), x_BPD[:, 0]
+    keep_BP = off[None] < n_B[:, None]
+    lp_BP = lp_BPV.gather(-1, tgt_BP[..., None])[..., 0] * keep_BP
+    ent_BP = -(lp_BPV.exp() * lp_BPV).sum(-1) * keep_BP
+    return lp_BP, ent_BP, x_BPD[:, 0]
+
+
+def answer_logprob(model, ids_BL, mask_BL, n_B) -> tuple[torch.Tensor, torch.Tensor]:
+    """b_B = sum log p(scored tokens), h_cue_BD (gold_scores). -> ([B], [B, D])"""
+    lp_BP, _, h_BD = gold_scores(model, ids_BL, mask_BL, n_B)
+    return lp_BP.sum(1), h_BD
 
 
 @torch.no_grad()
@@ -86,12 +94,24 @@ def greedy_answers(model, tok, seqs, n_new, device) -> list[str]:
     return [tok.decode(o[L:], skip_special_tokens=True).split("}")[0] for o in out]
 
 
-def trace_table(prompts: pd.DataFrame) -> pd.DataFrame:
-    """Stage A prompts (rollout/s*.prompts.parquet) -> one row per sampled trace; reward -1 = truncated."""
+def trace_table(prompts: pd.DataFrame, max_correct=None, max_incorrect=None) -> pd.DataFrame:
+    """Stage A prompts (rollout/s*.prompts.parquet) -> one row per sampled trace; reward -1 = truncated. max_correct /
+    max_incorrect: keep only the first such finished traces of each prompt (rollout.select_traces); None = every trace."""
+    pick = (lambda rs: range(len(rs))) if max_correct is None else (lambda rs: select_traces(rs, max_correct, max_incorrect))
     rows = [dict(prompt_id=p.prompt_id, trace_id=f"{p.prompt_id}_{i}", split=p.split, answer=p.answer, pass_rate=p.pass_rate,
-                 prompt_ids=list(p.prompt_ids), ids=list(ids), reward=int(r), finished=bool(r >= 0))
-            for p in prompts.itertuples() for i, (ids, r) in enumerate(zip(p.sample_ids, p.sample_rewards))]
+                 prompt_ids=list(p.prompt_ids), ids=list(p.sample_ids[i]), reward=int(p.sample_rewards[i]),
+                 finished=bool(p.sample_rewards[i] >= 0))
+            for p in prompts.itertuples() for i in pick(p.sample_rewards)]
     return pd.DataFrame(rows)
+
+
+def load_traces(cfg, B) -> pd.DataFrame:
+    """This shard's traces of the stage-A dataset B.data (rollout/s*.prompts.parquet under output_root)."""
+    prompts = pd.concat([pd.read_parquet(f) for f in sorted((Path(cfg.output_root) / B.data / "rollout").glob("s*.prompts.parquet"))],
+                        ignore_index=True)
+    if B.mixed_only:
+        prompts = prompts[(prompts.pass_rate > 0) & (prompts.pass_rate < 1)]
+    return trace_table(prompts, B.max_correct, B.max_incorrect).iloc[cfg.shard::cfg.num_shards].reset_index(drop=True)
 
 
 def chunk_rows(model, tok, traces: pd.DataFrame, B, device):
@@ -121,13 +141,15 @@ def chunk_rows(model, tok, traces: pd.DataFrame, B, device):
                 cue_seqs.append(tr.prompt_ids + tr.ids[:t] + cue_ids + gold_ids)
                 greedy_seqs.append(tr.prompt_ids + tr.ids[:t] + cue_ids)
                 golds.append(gold_ids)
-    b_N, cue_N = np.empty(len(rows)), [None] * len(rows)
+    b_N, ent_N, cue_N = np.empty(len(rows)), np.empty(len(rows)), [None] * len(rows)
     for batch in batches([len(s) for s in cue_seqs], B.batch_tokens):
         ids_BL, mask_BL = padded([cue_seqs[k] for k in batch], device)
-        b_B, h_BD = answer_logprob(model, ids_BL, mask_BL, torch.tensor([len(golds[k]) for k in batch], device=device))
+        n_B = torch.tensor([len(golds[k]) for k in batch], device=device)
+        lp_BP, ent_BP, h_BD = gold_scores(model, ids_BL, mask_BL, n_B)
+        b_N[batch], ent_N[batch] = lp_BP.sum(1).cpu().numpy(), (ent_BP.sum(1) / n_B).cpu().numpy()
         for i, k in enumerate(batch):
-            b_N[k], cue_N[k] = b_B[i].item(), h_BD[i].to("cpu", torch.bfloat16)
-    df = pd.DataFrame(rows).assign(b=b_N, greedy_correct=-1)
+            cue_N[k] = h_BD[i].to("cpu", torch.bfloat16)
+    df = pd.DataFrame(rows).assign(b=b_N, ent_gold=ent_N, greedy_correct=-1)
     if B.greedy_tokens:
         for batch in batches([len(s) for s in greedy_seqs], B.batch_tokens):
             preds = greedy_answers(model, tok, [greedy_seqs[k] for k in batch], B.greedy_tokens, device)
@@ -144,11 +166,7 @@ def run(cfg):
     out, B = paths.run_dir(cfg), cfg.belief
     (out / "belief").mkdir(parents=True, exist_ok=True)
     check_config(out, cfg)  # shards share one dir and must share its config; a different config still refuses (never overwritten)
-    prompts = pd.concat([pd.read_parquet(f) for f in sorted((Path(cfg.output_root) / B.data / "rollout").glob("s*.prompts.parquet"))],
-                        ignore_index=True)
-    if B.mixed_only:
-        prompts = prompts[(prompts.pass_rate > 0) & (prompts.pass_rate < 1)]
-    traces = trace_table(prompts).iloc[cfg.shard::cfg.num_shards].reset_index(drop=True)
+    traces = load_traces(cfg, B)
     tok, device, model = AutoTokenizer.from_pretrained(cfg.model.path), "cuda" if torch.cuda.is_available() else "cpu", None
     n_chunks = -(-len(traces) // B.chunk_traces)
     for c in range(n_chunks):

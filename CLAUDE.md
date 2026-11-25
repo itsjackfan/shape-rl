@@ -32,6 +32,7 @@ src/shape_rl/
   rollout.py          counterfactual rollouts (vLLM): traces -> branch points -> MC labels of V(s_t), Q(s_t, a)
   hidden.py, encode.py  last-layer states at the branch points
   belief.py           ssl-1 S0: gold-answer log-prob after a cue at anchors + state / entropy / attention stats (configs/belief.yaml)
+  attr.py             spr: gold-answer log-prob after deleting windows of response tokens (configs/attr.yaml; attr/ = loo, shapley)
   ssl.py              offline estimators (heads exported for RL); contrastive.py C0-C3 projections; ssl_metrics.py metrics, ceilings
 cluster/              launch.py (log gate, queue choice, sbatch), run.sbatch, zero3.yaml, setup.sh, hooks/post-commit
 tests/                shape + smoke tests (mocked hub/lm-eval; `-m slow` runs a tiny real GRPO step)

@@ -1,0 +1,3 @@
+# Random unions of 1..max_windows windows per set (Shapley-style sampling); phi_t by regression on set membership.
+defaults: [_base, _self_]
+sets: {_target_: shape_rl.attr.shapley_sets, _partial_: true, sizes: [4, 16, 64], max_windows: 8, n_sets: 1024}

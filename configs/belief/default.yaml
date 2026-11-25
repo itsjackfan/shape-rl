@@ -1,5 +1,7 @@
 data: ???              # rollout dataset dir <exp>/<ablation> under output_root (rollout/s*.prompts.parquet)
 mixed_only: true       # prompts with 0 < pass rate < 1 (within-prompt contrast); false = every sampled trace
+max_correct: null      # first finished correct / incorrect traces per prompt (rollout.select_traces); null = every trace
+max_incorrect: null
 stride: 64             # anchor every `stride` response tokens, plus t = 0 and t = T - 1
 cue: "\n\nSo the final answer is \\boxed{"
 layers: [16, 24, 32]   # hidden_states indices (32 = post-norm last layer of Qwen3.5-4B)
