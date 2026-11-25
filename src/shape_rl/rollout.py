@@ -216,9 +216,11 @@ def branch_chunk(eng, tok, chunk: pd.DataFrame, cfg, excluded, ck: Checkpoint):
 
 
 def check_config(out: Path, cfg):
-    """A dataset dir holds one config: shards and restarts must match it (outputs are never overwritten)."""
+    """A dataset dir holds one config: shards and restarts must match it (outputs are never overwritten). The code hash is
+    left out: paths.check_code owns it (a resubmitted shard may carry a fix)."""
     c = OmegaConf.to_container(cfg, resolve=True)
     c.pop("shard")
+    c.pop("code", None)
     f = out / "config.yaml"
     if f.exists():
         if OmegaConf.to_container(OmegaConf.load(f)) != c:

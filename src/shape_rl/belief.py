@@ -99,7 +99,8 @@ def trace_table(prompts: pd.DataFrame, max_correct=None, max_incorrect=None) -> 
     max_incorrect: keep only the first such finished traces of each prompt (rollout.select_traces); None = every trace."""
     pick = (lambda rs: range(len(rs))) if max_correct is None else (lambda rs: select_traces(rs, max_correct, max_incorrect))
     rows = [dict(prompt_id=p.prompt_id, trace_id=f"{p.prompt_id}_{i}", split=p.split, answer=p.answer, pass_rate=p.pass_rate,
-                 prompt_ids=list(p.prompt_ids), ids=list(p.sample_ids[i]), reward=int(p.sample_rewards[i]),
+                 prompt_ids=p.prompt_ids.tolist(), ids=p.sample_ids[i].tolist(),  # python ints: vLLM requests reject numpy ints
+                 reward=int(p.sample_rewards[i]),
                  finished=bool(p.sample_rewards[i] >= 0))
             for p in prompts.itertuples() for i in pick(p.sample_rewards)]
     return pd.DataFrame(rows)

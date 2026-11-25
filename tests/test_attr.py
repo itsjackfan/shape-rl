@@ -61,6 +61,10 @@ def test_box_prefix():
     assert (tok.decode(ids[:n]) + attr.box_prefix(tok, ids, n)).endswith("and \\boxed{")
 
 
+def assert_ints(prompts):
+    assert all(type(t) is int for p in prompts for t in p)  # vLLM serializes requests and rejects numpy ints
+
+
 @pytest.mark.slow
 def test_attr_generative_smoke(cfg_factory, monkeypatch):
     from transformers import AutoTokenizer
@@ -71,6 +75,8 @@ def test_attr_generative_smoke(cfg_factory, monkeypatch):
     rollout.run(rcfg, engine=eng)
     cfg = cfg_factory("attr", overrides=["model=tiny", "ablation=abl-gen", "attr.data=test-exp/abl", "attr.sets.sizes=[1]",
                                          "attr.cue=null", "attr.generate.n=2", "attr.chunk_traces=1"])
+    run = eng.run
+    eng.run = lambda prompts, *a: (assert_ints(prompts), run(prompts, *a))
     attr.run(cfg, engine=eng)
     df = pd.concat([pd.read_parquet(f) for f in sorted((attr.paths.run_dir(cfg) / "attr").glob("s000_c*.parquet"))], ignore_index=True)
     assert np.isfinite(df.b).all() and df.p_correct.between(0, 1).all() and (df.starts.map(len) == 0).sum() == df.trace_id.nunique() >= 1
