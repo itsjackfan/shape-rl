@@ -19,7 +19,7 @@ configs/              Hydra. train.yaml, eval.yaml share base.yaml
 src/shape_rl/
   paths.py            exp = git branch; run dir; never-overwrite; run guard
   tracking.py         the only WandB interface; fixed metric namespaces
-  data.py             train loaders -> {prompt, answer, suite}
+  data.py             train loaders -> {prompt, answer, suite}; prompt_id and split_of (problem identity and split)
   rewards.py          grade (last \boxed of a finished response) + Correctness (RL reward = grade; truncated = 0)
   advantage.py        AdvantageEstimator base (observe hidden states, forward -> (n,) or (n, T)); one subclass per ablation
   trainer.py          ShapeTrainer(GRPOTrainer): estimator + hidden-state hook, DAPO dynamic sampling, FLOP count/budget, per-suite metrics
@@ -29,6 +29,10 @@ src/shape_rl/
   rollout.py          counterfactual rollouts (vLLM): traces -> branch points -> MC labels of V(s_t), Q(s_t, a)
   hidden.py, encode.py  last-layer states at the branch points
   ssl.py              offline estimators (heads exported for RL, C3 included); contrastive.py C0-C2 projections; ssl_metrics.py metrics, ceilings
+src/credit/           step-wise credit from answer geometry (ssl-diag): data.py tries, points, references; _cache.py functional
+                      cache layers; encoder.py frozen model, cue and state-stream adapters, exact two-sweep backward; estimator.py
+                      readout, losses, self-prediction target; train.py one loop for every arm; evaluate.py extract, score, pair;
+                      checks.py gradient, profile, memory and precision diagnostics
 cluster/              launch.py (log gate, queue choice, sbatch), run.sbatch, zero3.yaml, setup.sh, hooks/post-commit
 tests/                shape + smoke tests (mocked hub/lm-eval; `-m slow` runs a tiny real GRPO step)
 scripts/tmp_<exp>/    one-off scripts; delete once results are documented (ask first)

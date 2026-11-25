@@ -8,7 +8,6 @@ Indexing. Response tokens r_0..r_{T-1} follow the prompt; `t` indexes the respon
 Outcome codes: 1 / 0 = finished response graded by its last \\boxed{} (no box = 0); -1 = truncated (unknown, never a failure).
 Shapes: M = continuations per (state, action), A = 1 + n_alt actions, K = top-k logprobs kept per position.
 """
-import hashlib
 import itertools
 import os
 import pickle
@@ -22,17 +21,8 @@ from hydra.utils import instantiate
 from omegaconf import OmegaConf
 
 from shape_rl import paths
-from shape_rl.data import chat_prompt_ids
+from shape_rl.data import chat_prompt_ids, prompt_id, split_of
 from shape_rl.rewards import grade, stop_ids
-
-
-def prompt_id(messages) -> str:
-    return hashlib.sha1(messages[-1]["content"].encode()).hexdigest()[:16]
-
-
-def split_of(pid: str, split) -> str:
-    h = int(pid, 16) % 100
-    return "train" if h < split[0] else "val" if h < split[0] + split[1] else "test"
 
 
 def topk_entropy(logprobs_K: np.ndarray) -> float:

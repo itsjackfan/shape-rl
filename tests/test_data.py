@@ -27,3 +27,7 @@ def test_loader_schema(cfg_factory, name, answer):
 def test_load_train_gates(cfg_factory):
     assert len(data.load_train(cfg_factory(overrides=["data/train=[gsm8k,math]"]).data.train)) == 3
     assert len(data.load_train(cfg_factory(overrides=["data/train=[gsm8k]"]).data.train)) == 2
+
+
+def test_split_of_assigns_by_id_hash():
+    assert [data.split_of(p, [70, 15, 15]) for p in ("ff", "4b", "5a")] == ["train", "val", "test"]

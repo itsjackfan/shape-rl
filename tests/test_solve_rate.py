@@ -5,7 +5,7 @@ import datasets
 import pandas as pd
 
 from shape_rl import data
-from shape_rl.rollout import prompt_id
+from shape_rl.data import prompt_id
 
 STOP = 9
 

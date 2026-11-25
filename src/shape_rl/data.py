@@ -1,10 +1,21 @@
 """Train loaders: one function per dataset -> Dataset with columns {prompt (chat messages), answer (str), suite (str)}."""
+import hashlib
+
 import datasets
 from hydra.utils import instantiate
 
 from shape_rl.rewards import last_boxed
 
 MATH_PROMPT = "{q}\nPlease reason step by step, and put your final answer within \\boxed{{}}."
+
+
+def prompt_id(messages) -> str:
+    return hashlib.sha1(messages[-1]["content"].encode()).hexdigest()[:16]
+
+
+def split_of(pid: str, split) -> str:
+    h = int(pid, 16) % 100
+    return "train" if h < split[0] else "val" if h < split[0] + split[1] else "test"
 
 
 def _chat(q):
@@ -84,8 +95,6 @@ def by_solve_rate(sources: dict, rollouts: str, cap: int, lo: float = 0.0, hi: f
 
     import numpy as np
     import pandas as pd
-
-    from shape_rl.rollout import prompt_id
 
     df = pd.concat([pd.read_parquet(f, columns=["prompt_id", "sample_ids", "sample_rewards"])
                     for f in sorted(glob.glob(f"{rollouts}/rollout/s*.prompts.parquet"))])
