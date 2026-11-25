@@ -57,7 +57,10 @@ HYPOTHESIS: it is shown that models can effectively encode the predicted next st
     - ABL1 `spr-attr-entropy` `spr-rescore-entropy`: for each rollout, track baseline metrics of last-layer attention scores, entropy of the current tokens, logprobs of the gold answer appended directly after the last token, entropy of the gold answer appended directly after; no rollout chunking, etc.
     - ABL2 `spr-chunkattr-counterfactual-loo` `spr-rescore-loo`: starting from a gold rollout, move a sliding window indexed by size and start index across the sequence and see the changes in the answer-based metrics above (logprobs, entropy, and attention scores); each token has an attribution score that is the average of all of the different windows it's part of (e.g. each token with window length 3 should have 3 different scores unless they're on the end)
     - ABL3 `spr-chunkattr-counterfactual-shapley` `spr-rescore-shapley`: same as `counterfactual-loo`, except with random Shapley-style random sampling across multiple randomly-indexed windows at once
+- 2026-11-25 13:56 `spr-chunkattr-loo-paragraphs` `spr-chunkattr-loo-lines` `spr-chunkattr-shapley-paragraphs` `spr-chunkattr-shapley-lines`: same attribution ablation as above, but instead of chunks split by lines and paragraphs instead
+
 **GOAL: establish that there are causal relationships between certain tokens and answer correctness.** If causal relationships do exist, further work determining the direction of the relationship and better credit assignment can progress.
+
 
 - 2026-11-24 16:49 `spr-attr-qwen-activations`: use gradient attribution-style methods to train an encoder over weight-space activations, where the weights that are considered "positive" are picked out by gradient attribution over a certain percentage threshold
     - ABL1 `spr-attr-qwen-act-naive`: present a set of questions and conduct rollouts / get teacher-forced cross-entropy scores compared against gold reasoning traces and answers; train an encoder on which activations, then based on the token activations, see if there are any patterns
