@@ -13,7 +13,7 @@ import torch.distributed as dist
 
 from . import kernels
 from .data import pool, plant_marks, load_tries
-from .estimator import AuxPredictor, BINS, Pass, Readout
+from .estimator import AuxPredictor, BINS, LatentPredictor, Pass, Readout
 
 
 class TrainingStep:
@@ -127,6 +127,8 @@ class _Checkpoint:
                              f"this run uses {kernels.fingerprint()}")
         self.encoder.load_state_dict(checkpoint)
         self.readout.load_coefficients(checkpoint['readout'])
+        if checkpoint.get('handle') is not None:
+            self.readout.load_handle(checkpoint['handle'])
         if self.aux is not None:
             self.aux.load_state_dict(checkpoint['aux'])
         self.step.load_state_dict(checkpoint['opt'])
@@ -136,8 +138,9 @@ class _Checkpoint:
         names = ['refs', 'rank', 'lr', 'readout_lr', 'passes', 'max_updates', 'spr_beta',
                  'spr_k', 'spr_boundary', 'seed', 'plant', 'plant_acc', 'eval_problems',
                  'fit_problems', 'aux_k', 'aux_w', 'aux_rank', 'force_td', 'cache', 'readout0',
-                 'eval_every', 'largest']
-        defaults = dict(aux_k=0, aux_w=1., aux_rank=16, force_td=False, plant_acc=.75)
+                 'eval_every', 'largest', 'coverage', 'latent_w', 'latent_dim', 'spr_reach']
+        defaults = dict(aux_k=0, aux_w=1., aux_rank=16, force_td=False, plant_acc=.75, coverage=False, latent_w=0.,
+                        latent_dim=64, spr_reach='')
         if self.args.stream:
             names += ['no_stream', 'stream_rank', 'stream_lr', 'stream_prompt', 'stream_cue', 'clip']
         defaults['largest'] = False
@@ -164,7 +167,7 @@ class _Checkpoint:
         if self.aux is not None:
             auxiliary = {key: value.detach().cpu() for key, value in self.aux.state_dict().items()}
         payload = {**self.encoder.state_dict(), 'readout': self.readout.coefficients().detach().cpu(),
-                   'aux': auxiliary, 'opt': self.step.state_dict(), 'kernels': kernels.fingerprint(),
+                   'handle': self.readout.handle(), 'aux': auxiliary, 'opt': self.step.state_dict(), 'kernels': kernels.fingerprint(),
                    'state': self.state, 'args': vars(self.args)}
         tmp = path.with_suffix('.tmp')
         torch.save(payload, tmp)
@@ -251,7 +254,7 @@ def _evaluate(ps, ro, ro0, order, checkpoint, encoder, marks, data, rank, world,
 def _record(result, gm, gs, update, started, dev, world, stream):
     lon = np.array([x[2] for x in result.records])
     drift = result.drift or (np.nan, np.nan)
-    values = torch.tensor([lon.sum(), result.aux_sum, len(lon), result.tokens, result.aux_n, *drift],
+    values = torch.tensor([lon.sum(), result.aux_sum, len(lon), result.tokens, result.aux_n, *drift, result.copy_sum],
                           device=dev, dtype=torch.float64)
     cuda = str(dev).startswith('cuda')
     memory = torch.tensor([resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**20,
@@ -267,7 +270,8 @@ def _record(result, gm, gs, update, started, dev, world, stream):
         record.update(grad_norm_stream=round(gs, 3), drift=float(values[5] / world),
                       drift_cos=float(values[6] / world), host_gb=round(float(memory[0]), 1))
     else:
-        record.update(aux=float(values[1] / max(float(values[4]), 1.)), aux_points=int(values[4]))
+        record.update(aux=float(values[1] / max(float(values[4]), 1.)), aux_points=int(values[4]),
+                      copy=float(values[7] / max(float(values[4]), 1.)))
     return record
 
 
@@ -292,9 +296,13 @@ def run(args, encoder=None, data=None, tries=None, readout_state=None):
     data = pool(Path(args.cache)) if data is None else data
     r0 = torch.load(Path(args.readout0), weights_only=False) if readout_state is None else readout_state
     stats = [torch.tensor(r0[k], device=dev) for k in ('xmu', 'xsd', 'amu', 'asd')]
-    ro, ro0 = Readout(r0['params']).to(dev), Readout(r0['params']).to(dev)
+    ro = Readout(r0['params'], width=len(stats[0]) if args.coverage else None).to(dev)
+    ro0 = Readout(r0['params']).to(dev)
     aux = AuxPredictor(len(stats[0]), args.aux_rank, stats[0], stats[1]).to(dev) if args.aux_k > 0 else None
-    step = TrainingStep(encoder, ro, args, aux)
+    latent = LatentPredictor(len(stats[0]), args.latent_dim).to(dev) if args.latent_w > 0 else None
+    assert aux is None or latent is None, 'the separate output and future cue-state prediction are separate arms'
+    extra = aux if aux is not None else latent  # trained with the cue adapter, saved as 'aux'
+    step = TrainingStep(encoder, ro, args, extra)
     if world > 1:
         step.broadcast()
     order = _Order(data, args, world)
@@ -306,8 +314,10 @@ def run(args, encoder=None, data=None, tries=None, readout_state=None):
     ps = Pass(data, encoder, tries, args.refs, *stats, marks=marks, beta=args.spr_beta,
               k=args.spr_k, boundary=args.spr_boundary, aux=aux, aux_k=args.aux_k,
               aux_w=args.aux_w, force_td=args.force_td, stream_prompt=bool(args.stream_prompt),
-              stream_cue=bool(args.stream_cue), drift=args.stream, chunked=args.stream)
-    checkpoint = _Checkpoint(out, args, encoder, ro, aux, step, rank)
+              stream_cue=bool(args.stream_cue), drift=args.stream, chunked=args.stream,
+              latent=latent, latent_w=args.latent_w,
+              reach=[int(o) for o in args.spr_reach.split(',')] if args.spr_reach else ())
+    checkpoint = _Checkpoint(out, args, encoder, ro, extra, step, rank)
     checkpoint.resume(dev)
     state = checkpoint.state
     say(f"[train] world {world}; {len(order.train)} training problems; {order.max_updates} updates; norm {order.norm:.2f}", flush=True)
@@ -330,7 +340,8 @@ def run(args, encoder=None, data=None, tries=None, readout_state=None):
         window.append(record)
         if (update + 1) % args.log_every == 0 or update == 0:
             report = {key: float(np.mean([row[key] for row in window])) for key in record if key != 'update'}
-            say(f"[train] update {update + 1}: {json.dumps(report)} | readout {ro.coefficients().detach().tolist()}", flush=True)
+            say(f"[train] update {update + 1}: {json.dumps(report)} | readout {ro.coefficients().detach().tolist()}"
+                + (f" | unseen handle {ro.unseen.detach().tolist()}" if ro.unseen is not None else ''), flush=True)
             if args.stream:
                 say(f'[train] sizes {encoder.sizes()}', flush=True)
             window = []
@@ -357,13 +368,13 @@ def parser():
     ap.add_argument('--refs', choices=['adapted', 'frozen'], default='adapted')
     integers = dict(rank=16, passes=3, max_updates=0, eval_every=250, eval_problems=200,
                     fit_problems=100, log_every=10, spr_k=5, aux_k=0, aux_rank=16,
-                    stream_rank=16, stream_prompt=1, stream_cue=0)
-    floats = dict(lr=1e-4, readout_lr=1e-3, plant=0., plant_acc=.75, aux_w=1., stream_lr=1e-4)
+                    stream_rank=16, stream_prompt=1, stream_cue=0, latent_dim=64)
+    floats = dict(lr=1e-4, readout_lr=1e-3, plant=0., plant_acc=.75, aux_w=1., stream_lr=1e-4, latent_w=0.)
     for name, default in integers.items():
         ap.add_argument('--' + name.replace('_', '-'), type=int, default=default)
     for name, default in floats.items():
         ap.add_argument('--' + name.replace('_', '-'), type=float, default=default)
-    for name in ('largest', 'force_td', 'no_stream'):
+    for name in ('largest', 'force_td', 'no_stream', 'coverage'):
         ap.add_argument('--' + name.replace('_', '-'), action='store_true')
     ap.add_argument('--clip', choices=['joint', 'group'], default='group')
     ap.add_argument('--spr-boundary', choices=['full', 'one'], default=None)
@@ -371,6 +382,7 @@ def parser():
     ap.add_argument('--ckpt-every', type=int, default=None)
     ap.add_argument('--seed', type=int, default=None)
     ap.add_argument('--tag', default=None)
+    ap.add_argument('--spr-reach', default='', help='comma-separated self-prediction offsets in 256-token positions')
     return ap
 
 

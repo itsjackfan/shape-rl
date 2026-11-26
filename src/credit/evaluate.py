@@ -127,6 +127,7 @@ def _values(points, meta, states, readout, checkpoint, which):
         "cmp": np.asarray(readout["comparator"]),
     }
     unm = float(readout["unm_grade"])
+    handle = checkpoint.get("handle")  # the coverage handle, read only with the arm's own readout numbers
     keys_N = points.trace_id.values
     prob_N, tries_N = points.prompt_id.values, points.g.values.astype(int)
     srow = {(str(k), int(t)): row for row, (k, t) in enumerate(zip(states["keys"], states["ts"]))}
@@ -183,6 +184,7 @@ def _values(points, meta, states, readout, checkpoint, which):
                 grades_A = np.array([y_of[(problem, ans[k])] for k in oth])
                 values[name][row] = _value(
                     centered_AD, x_D, categories_A, grades_A, t_N[row], q_Q, unm,
+                    handle if kr == "on" else None,
                 )
 
     _average(values, keys_N, t_N)
@@ -214,8 +216,9 @@ def _average(values, keys_N, t_N):
         values[k + ", averaged over 768 tokens"] = averaged_N
 
 
-def _value(centered_AD, x_D, categories_A, grades_A, t, q_Q, unm):
-    """Evaluation keeps the legacy norm-product epsilon, unlike training normalization."""
+def _value(centered_AD, x_D, categories_A, grades_A, t, q_Q, unm, handle=None):
+    """Evaluation keeps the legacy norm-product epsilon, unlike training normalization. handle: the checkpoint's
+    coverage handle ({'direction', 'unseen'}) or None."""
     cosine_A = (centered_AD @ x_D) / (np.linalg.norm(centered_AD, axis=1) * np.linalg.norm(x_D) + 1e-9)
     cands = sorted(set(categories_A))
     u = np.log1p(t / 256)
@@ -223,7 +226,12 @@ def _value(centered_AD, x_D, categories_A, grades_A, t, q_Q, unm):
     count_C = np.array([(categories_A == cc).sum() for cc in cands], float)
     grade_C = np.array([grades_A[categories_A == cc].mean() for cc in cands])
 
-    logits_C = Readout.numpy_logits(q_Q, scores_C, count_C, u)
+    unseen = None
+    if handle is not None:
+        direction_D = np.asarray(handle["direction"], np.float32)
+        cosine = float(x_D @ direction_D / (np.linalg.norm(x_D) * np.linalg.norm(direction_D) + 1e-9))
+        unseen = (np.asarray(handle["unseen"]), cosine)
+    logits_C = Readout.numpy_logits(q_Q, scores_C, count_C, u, unseen)
     probability_C = np.exp(logits_C - logits_C.max())
     probability_C /= probability_C.sum()
     return float(probability_C[:-1] @ grade_C + probability_C[-1] * unm)
