@@ -58,10 +58,11 @@ HYPOTHESIS: it is shown that models can effectively encode the predicted next st
     - ABL2 `spr-chunkattr-counterfactual-loo` `spr-rescore-loo`: starting from a gold rollout, move a sliding window indexed by size and start index across the sequence and see the changes in the answer-based metrics above (logprobs, entropy, and attention scores); each token has an attribution score that is the average of all of the different windows it's part of (e.g. each token with window length 3 should have 3 different scores unless they're on the end)
     - ABL3 `spr-chunkattr-counterfactual-shapley` `spr-rescore-shapley`: same as `counterfactual-loo`, except with random Shapley-style random sampling across multiple randomly-indexed windows at once
 - 2026-11-25 13:56 `spr-chunkattr-loo-paragraphs` `spr-chunkattr-loo-lines` `spr-chunkattr-shapley-paragraphs` `spr-chunkattr-shapley-lines`: same attribution ablation as above, but instead of chunks split by lines and paragraphs instead
-- 2026-11-26 10:05 `spr-ent-split-tests`: same three attribution ablations as above, but targeting chunks that are split by high-entropy tokens at a particular threshold instead
+- 2026-11-26 10:05 `spr-ent-split-tests`: same three attribution ablations as above, but targeting chunks and tokens that are split by high-entropy tokens at a particular threshold instead; attribute both on samples of specific tokens, as well as samples of chunks delineated on high entropy
     - 2026-11-26 10:06 `spr-ent-poc`: first, check if the high-entropy token artifact still exists, and check the length distribution of splitting by high-entropy tokens across a trace
     - 2026-11-26 11:20 `spr-attn-poc`: check for high-attention token artifacts a la H2O
     - 2026-11-26 11:56 `spr-attn-reg-poc`: H2O accumulated attention probe across each head with prompt tokens included (faithful to the original setup), but regularised by the length of the sequence that token could see
+- 2026-11-26 18:02 `spr-attn-split-tests`: same three attribution ablations as above, but targeting chunks and tokens that are split by high-attention tokens at a particular threshold instead; attribute both on samples of specific tokens, as well as samples of chunks delineated on high attention
 
 **GOAL: establish that there are causal relationships between certain tokens and answer correctness.** If causal relationships do exist, further work determining the direction of the relationship and better credit assignment can progress.
 
