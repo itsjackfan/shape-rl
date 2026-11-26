@@ -42,6 +42,7 @@ HYPOTHESIS: it is shown that models can effectively encode the predicted next st
 - 2026-11-26 10:05 `spr-ent-split-tests`: same three attribution ablations as above, but targeting chunks that are split by high-entropy tokens at a particular threshold instead
     - 2026-11-26 10:06 `spr-ent-poc`: first, check if the high-entropy token artifact still exists, and check the length distribution of splitting by high-entropy tokens across a trace
     - 2026-11-26 11:20 `spr-attn-poc`: check for high-attention token artifacts a la H2O
+    - 2026-11-26 11:56 `spr-attn-reg-poc`: H2O accumulated attention probe across each head with prompt tokens included (faithful to the original setup), but regularised by the length of the sequence that token could see
 
 **GOAL: establish that there are causal relationships between certain tokens and answer correctness.** If causal relationships do exist, further work determining the direction of the relationship and better credit assignment can progress.
 
