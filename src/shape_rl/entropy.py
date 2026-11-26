@@ -1,7 +1,9 @@
 """Per-token entropy and log-prob of each response token of a stage-A rollout dataset (one forward pass per trace).
 Row per trace: entropy[t] = entropy of pi(.|prompt + r_<t), the distribution r_t was sampled from (the "high-entropy token"
 of Wang et al. 2025); logprob[t] = log pi(r_t | prompt + r_<t); T_cut = response length before the final \\boxed (attr.py).
-Shapes: B batch, L padded length."""
+entropy.attention: also attn_received / attn_received_norm [T, F] = attention token r_t receives as a key from later queries, per
+full-attention layer (hidden.trace_pass; norm: 1 = a uniform query's share).
+Shapes: B batch, L padded length, F full-attention layers."""
 import time
 
 import hydra
@@ -27,7 +29,9 @@ def chunk_rows(model, tok, traces: pd.DataFrame, E, device) -> pd.DataFrame:
             rows[k] = dict(prompt_id=tr.prompt_id, trace_id=tr.trace_id, split=tr.split, reward=tr.reward, finished=tr.finished,
                            pass_rate=tr.pass_rate, T=T, T_cut=len(cut_before_box(tok, tr.ids)) if tr.reward == 1 else -1, ids=tr.ids,
                            entropy=r["entropy"][b, P - 1:P + T - 1].cpu().numpy().astype(np.float32),
-                           logprob=r["logprob"][b, P - 1:P + T - 1].cpu().numpy().astype(np.float32))
+                           logprob=r["logprob"][b, P - 1:P + T - 1].cpu().numpy().astype(np.float32),
+                           **({k: r[k][b, P:P + T].cpu().numpy().astype(np.float32).tolist() for k in ("attn_received", "attn_received_norm")}
+                              if E.attention else {}))
     return pd.DataFrame(rows)
 
 
@@ -45,7 +49,7 @@ def run(cfg):
         f = out / "entropy" / f"s{cfg.shard:03d}_c{c:03d}.parquet"
         if f.exists():
             continue
-        model = model or load_model(cfg.model.path).to(device)
+        model = model or load_model(cfg.model.path, attn_implementation="eager" if E.attention else "sdpa").to(device)
         t0 = time.time()
         write(chunk_rows(model, tok, traces.iloc[c * E.chunk_traces:(c + 1) * E.chunk_traces], E, device), f)
         print(f"[entropy] shard {cfg.shard} chunk {c + 1}/{n_chunks}: {time.time() - t0:.0f}s", flush=True)

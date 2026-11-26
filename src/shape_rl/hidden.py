@@ -40,11 +40,14 @@ def trace_pass(model, input_ids_BL, attention_mask_BL, layers, prompt_len_B, rec
     """One forward over whole traces -> per position: h [K, B, L, D] (bf16; hidden_states index: 0 = embeddings, i = layer i,
     last = post-norm), next-token entropy [B, L], logprob of the next input token [B, L] (NaN at a row's last valid position),
     and per full-attention layer [B, L, F] (NaN unless attn_implementation="eager"): the query row's attention entropy, its mass
-    on the prompt and on the last `recent` keys, and the mean attention the position receives from later valid queries."""
+    on the prompt and on the last `recent` keys, the mean attention the position receives from later valid queries, and that mean with each query's weight scaled by the number
+    of keys the query sees (attn_received_norm: 1 = the share a uniform query would give; comparable across positions, as H2O's
+    accumulated score is not)."""
     B, L = input_ids_BL.shape
     pos_L, valid_BL = torch.arange(L, device=input_ids_BL.device), attention_mask_BL.bool()
     later_BQK = (pos_L[None, :, None] > pos_L[None, None, :]) & valid_BL[:, :, None]  # query q after key k
-    stats, cap = {k: [] for k in ("attn_entropy", "attn_prompt", "attn_recent", "attn_received")}, {}
+    seen_BQ = valid_BL.cumsum(1)  # keys visible to each query (causal, right padding)
+    stats, cap = {k: [] for k in ("attn_entropy", "attn_prompt", "attn_recent", "attn_received", "attn_received_norm")}, {}
 
     def attn_hook(m, i, o):
         if o[1] is None:
@@ -54,6 +57,7 @@ def trace_pass(model, input_ids_BL, attention_mask_BL, layers, prompt_len_B, rec
         stats["attn_prompt"].append((w_BQK * (pos_L[None, None, :] < prompt_len_B[:, None, None])).sum(-1))
         stats["attn_recent"].append((w_BQK * ((pos_L[None, :, None] - pos_L[None, None, :]) < recent)).sum(-1))
         stats["attn_received"].append((w_BQK * later_BQK).sum(1) / later_BQK.sum(1).clamp_min(1))
+        stats["attn_received_norm"].append((w_BQK * seen_BQ[..., None] * later_BQK).sum(1) / later_BQK.sum(1).clamp_min(1))
 
     full = full_attention_layers(model)
     handles = [final_norm(model).register_forward_hook(lambda m, i, o: cap.__setitem__("x_BLD", o))]

@@ -9,6 +9,7 @@ entropy:
   mixed_only: true       # prompts with 0 < pass rate < 1
   max_correct: 1         # first finished correct / incorrect traces per prompt (rollout.select_traces); the attr runs use 1 / 0
   max_incorrect: 1
+  attention: false       # true: eager attention, per-token received attention per full-attention layer (needs smaller batch_tokens)
   batch_tokens: 32768    # padded tokens per forward pass
   chunk_traces: 64       # traces per resumable output chunk
 
