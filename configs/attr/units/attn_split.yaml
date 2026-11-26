@@ -1,0 +1,7 @@
+# High-attention units: distance-normalized received attention, mean over heads (shape_rl.attr.ScoreUnits).
+_target_: shape_rl.attr.ScoreUnits
+root: ${output_root}
+data: spr/spr-attn-reg-poc
+score: attention
+mode: chunks  # chunks | tokens | random
+q: 0.98

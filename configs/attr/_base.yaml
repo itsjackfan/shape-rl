@@ -1,7 +1,8 @@
 # Shared by every removal-set scheme (Hydra defaults).
 defaults:
-  - units: tokens  # unit of removal: tokens (blocks of units.size), lines, paragraphs (blank-line separated)
+  - units: tokens  # unit of removal: tokens (blocks of units.size), lines, paragraphs (blank-line separated), ent_split, attn_split
 data: ???              # rollout dataset dir <exp>/<ablation> under output_root (rollout/s*.prompts.parquet)
+variant: null          # sweep member: outputs go to <ablation>/<variant>/ (one log line covers the sweep)
 mixed_only: true       # prompts with 0 < pass rate < 1
 max_correct: 1         # first finished correct / incorrect traces per prompt (rollout.select_traces)
 max_incorrect: 0

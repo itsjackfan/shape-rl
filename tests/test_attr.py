@@ -161,3 +161,21 @@ def test_units():
     U = attr.text_units(tok, r, "\n\n")
     assert attr.loo_sets(U, None, sizes=[1], step=1) == [([a], [w]) for a, w in U]
     assert attr.span(U, 1, 2) == (U[1][0], U[1][1] + U[2][1])
+
+
+def test_score_units(tmp_path):
+    from safetensors.numpy import save_file
+
+    d = tmp_path / "exp" / "src"
+    (d / "entropy").mkdir(parents=True); (d / "heads").mkdir()
+    ent = [np.array([0, 5, 0, 0, 9, 0, 0, 0], np.float32), np.zeros(8, np.float32)]
+    pd.DataFrame({"trace_id": ["a", "b"], "entropy": ent, "P": [2, 2], "T": [8, 8], "offset": [0, 10]}).to_parquet(d / "entropy" / "s000_c000.parquet")
+    att = np.linspace(0, 1, 20, dtype=np.float32)[:, None, None].repeat(2, 1).repeat(3, 2); att[2 + 3] = 7  # trace a, response token 3
+    save_file({"dist": att.astype(np.float16)}, d / "heads" / "s000_c000.safetensors")
+    U = attr.ScoreUnits(str(tmp_path), "exp/src", "entropy", "chunks", q=0.9)
+    r = np.arange(6)  # response cut to 6 tokens
+    assert U(None, r, "a") == [(0, 1), (1, 3), (4, 2)] and U(None, r, "b") == [(0, 6)]
+    assert attr.ScoreUnits(str(tmp_path), "exp/src", "entropy", "tokens", q=0.9)(None, r, "a") == [(1, 1), (4, 1)]
+    rnd = attr.ScoreUnits(str(tmp_path), "exp/src", "entropy", "random", q=0.9)(None, r, "a")
+    assert len(rnd) == 2 and all(w == 1 and 0 <= s < 6 for s, w in rnd)
+    assert attr.ScoreUnits(str(tmp_path), "exp/src", "attention", "tokens", q=0.9)(None, r, "a") == [(3, 1)]

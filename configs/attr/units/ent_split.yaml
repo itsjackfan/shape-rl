@@ -1,0 +1,7 @@
+# High-entropy units from an entropy run of the same traces (shape_rl.attr.ScoreUnits).
+_target_: shape_rl.attr.ScoreUnits
+root: ${output_root}
+data: spr/spr-ent-poc
+score: entropy
+mode: chunks  # chunks | tokens | random
+q: 0.99       # threshold quantile over all response tokens (0.99: ~5 chunks per trace, median 22 tokens)

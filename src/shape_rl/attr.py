@@ -4,13 +4,15 @@ shorter), append a cue that ends in \boxed{ (cue: null = the trace's own text fr
   teacher-forced (always):      b(S)  = sum log p(gold + "}" | prompt + r without S + cue)    (belief.gold_scores)
                                 ent_gold(S) = mean entropy of pi at the gold tokens
   generative (generate.n > 0):  p_correct(S) = mean grade of generate.n answers sampled after the cue (vLLM, same GPU)
-S = union of windows of consecutive units (attr.units: token blocks, lines, or paragraphs), stored as token spans
+S = union of windows of consecutive units (attr.units: token blocks, lines, paragraphs, or ScoreUnits: chunks split at / single
+tokens of high entropy or attention from an earlier run), stored as token spans
 [start, start + size). One row per (trace, S); the reference S = {} has no windows.
 Token attribution (offline): phi_t = mean of b({}) - b(S) over the sets S that hold t (loo), or a regression of b(S) on the
 membership of S (shapley). Trace and anchor indexing as in belief.py (trace_id joins the two).
 Shapes: B batch, L padded length, P scored tokens, T response length after the cut.
 """
 import bisect
+import glob
 import re
 import time
 import zlib
@@ -21,6 +23,7 @@ import numpy as np
 import pandas as pd
 import torch
 from hydra.utils import instantiate
+from safetensors.numpy import load_file
 
 from shape_rl import paths
 from shape_rl.belief import batches, closing_masks, gold_scores, load_traces, padded, split_cue, vocab_texts
@@ -29,17 +32,45 @@ from shape_rl.rewards import grade, stop_ids
 from shape_rl.rollout import Engine, check_config, write
 
 
-def token_units(tok, r_T, size: int) -> list[tuple[int, int]]:
+def token_units(tok, r_T, size: int, trace_id=None) -> list[tuple[int, int]]:
     """Blocks of `size` tokens. -> units [(start, n_tokens)]"""
     return [(s, min(size, len(r_T) - s)) for s in range(0, len(r_T), size)]
 
 
-def text_units(tok, r_T, sep: str) -> list[tuple[int, int]]:
+def text_units(tok, r_T, sep: str, trace_id=None) -> list[tuple[int, int]]:
     """Spans that end with the token that completes each `sep` ("\\n" = lines, "\\n\\n" = paragraphs). -> [(start, n_tokens)]"""
     pieces = [vocab_texts(tok)[t] for t in r_T]
     ends_C = np.cumsum([len(p) for p in pieces])
     cuts = sorted({0, len(r_T)} | {int(np.searchsorted(ends_C, m.end())) + 1 for m in re.finditer(re.escape(sep), "".join(pieces))})
     return [(a, b - a) for a, b in zip(cuts, cuts[1:]) if b > a]
+
+
+class ScoreUnits:
+    """Units from a per-token score of an earlier run of the same traces: score = "entropy" (entropy run: entropy of pi before
+    r_t) or "attention" (entropy run with heads=true: distance-normalized received attention, mean over heads and layers).
+    threshold = the q-quantile over all response tokens of that run. mode = "chunks": split before every token at or above it;
+    "tokens": each such token is a unit of its own (no other token is removed); "random": as many random tokens per trace
+    (seeded by trace_id), the control for "tokens". Windows over "tokens"/"random" units must be 1 unit (attr.sets.sizes=[1])."""
+
+    def __init__(self, root: str, data: str, score: str, mode: str, q: float):
+        d, self.mode, self.s = f"{root}/{data}", mode, {}
+        for f in sorted(glob.glob(f"{d}/entropy/s*_c*.parquet")):
+            df = pd.read_parquet(f, columns=["trace_id", "entropy"] + (["P", "T", "offset"] if score == "attention" else []))
+            if score == "entropy":
+                self.s |= dict(zip(df.trace_id, df.entropy))
+            else:
+                a = load_file(f.replace("/entropy/", "/heads/").replace(".parquet", ".safetensors"))["dist"].astype(np.float32).mean((1, 2))
+                self.s |= {r.trace_id: a[r.offset + r.P:r.offset + r.P + r.T] for r in df.itertuples()}
+        self.thr = float(np.quantile(np.concatenate(list(self.s.values())), q))
+
+    def __call__(self, tok, r_T, trace_id) -> list[tuple[int, int]]:
+        hi = np.flatnonzero(np.asarray(self.s[trace_id])[:len(r_T)] >= self.thr)
+        if self.mode == "chunks":
+            cuts = sorted({0, len(r_T)} | set(hi.tolist()))
+            return [(a, b - a) for a, b in zip(cuts, cuts[1:])]
+        if self.mode == "random":
+            hi = np.sort(np.random.default_rng(zlib.crc32(trace_id.encode())).choice(len(r_T), len(hi), replace=False))
+        return [(int(i), 1) for i in hi]
 
 
 def span(units, i: int, k: int) -> tuple[int, int]:
@@ -123,7 +154,7 @@ def chunk_rows(scores, tok, traces: pd.DataFrame, A, make_sets, seed) -> pd.Data
     for tr in traces.itertuples():
         r_T, cue = trace_cut(tok, tr, A.cue)
         rng = np.random.default_rng([seed, zlib.crc32(tr.trace_id.encode())])
-        for starts, sizes in [([], [])] + make_sets(r_T, rng):
+        for starts, sizes in [([], [])] + make_sets(r_T, rng, tr.trace_id):
             rows.append(dict(prompt_id=tr.prompt_id, trace_id=tr.trace_id, split=tr.split, pass_rate=tr.pass_rate, T=len(r_T),
                              starts=starts, sizes=sizes, answer=tr.answer))
             prefixes.append(tr.prompt_ids + r_T[kept(len(r_T), starts, sizes)].tolist())
@@ -138,7 +169,8 @@ def run(cfg, engine=None):
     paths.guard(cfg)
     from transformers import AutoTokenizer
 
-    out, A = paths.run_dir(cfg), cfg.attr
+    A = cfg.attr
+    out = paths.run_dir(cfg) / A.variant if A.variant else paths.run_dir(cfg)  # variants of one logged ablation (a sweep)
     (out / "attr").mkdir(parents=True, exist_ok=True)
     check_config(out, cfg)  # shards share one dir and its config (as belief.py)
     traces, sets, units = load_traces(cfg, A), instantiate(A.sets), instantiate(A.units)
@@ -153,7 +185,7 @@ def run(cfg, engine=None):
             scores.insert(0, partial(logprob_scores, load_model(cfg.model.path).to(device), batch_tokens=A.batch_tokens, device=device))
         t0 = time.time()
         df = chunk_rows(scores, tok, traces.iloc[c * A.chunk_traces:(c + 1) * A.chunk_traces], A,
-                        lambda r_T, rng: sets(units(tok, r_T), rng), cfg.seed)
+                        lambda r_T, rng, tid: sets(units(tok, r_T, trace_id=tid), rng), cfg.seed)
         write(df, f)
         print(f"[attr] shard {cfg.shard} chunk {c + 1}/{n_chunks}: {len(df)} sets, {time.time() - t0:.0f}s", flush=True)
     (out / "attr" / f"s{cfg.shard:03d}.done").touch()
