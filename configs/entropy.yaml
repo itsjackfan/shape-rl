@@ -6,6 +6,7 @@ defaults:
 
 entropy:
   data: ???              # rollout dataset dir <exp>/<ablation> under output_root (rollout/s*.prompts.parquet)
+  variant: null          # sweep member: outputs go to <ablation>/<variant>/ (one log line covers the sweep)
   mixed_only: true       # prompts with 0 < pass rate < 1
   max_correct: 1         # first finished correct / incorrect traces per prompt (rollout.select_traces); the attr runs use 1 / 0
   max_incorrect: 1

@@ -60,7 +60,8 @@ def run(cfg):
     paths.guard(cfg)
     from transformers import AutoTokenizer
 
-    out, E = paths.run_dir(cfg), cfg.entropy
+    E = cfg.entropy
+    out = paths.run_dir(cfg) / E.variant if E.variant else paths.run_dir(cfg)  # variants of one logged ablation (a sweep)
     (out / "entropy").mkdir(parents=True, exist_ok=True)
     check_config(out, cfg)
     traces = load_traces(cfg, E)
