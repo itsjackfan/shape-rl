@@ -6,7 +6,10 @@ full-attention layer (hidden.trace_pass; norm: 1 = a uniform query's share).
 entropy.heads: per head, the attention every token of prompt + response receives (hidden.head_scores: acc = H2O's sum, mean,
 dist = over the head's distance baseline) -> heads/<chunk>.safetensors [N, F, H] (float16, N = sum of sequence lengths),
 rows hold offset (first row of the trace) and P (prompt length).
-Shapes: B batch, L padded length, F full-attention layers, H heads."""
+entropy.states: post-norm last-layer state after each response token r_t (the state that predicts r_{t+1}) and that position's
+query attention stats (entropy, mass on the prompt, mass on the last 32 keys; per full-attention layer) -> states/<chunk>.safetensors
+h [N, D], q_attn [N, F, 3] (float16, N = sum of response lengths); rows hold s_offset.
+Shapes: B batch, L padded length, F full-attention layers, H heads, D hidden size."""
 import time
 from pathlib import Path
 
@@ -24,7 +27,8 @@ from shape_rl.rollout import check_config, write
 
 
 def chunk_rows(model, tok, traces: pd.DataFrame, E, device) -> tuple[pd.DataFrame, dict]:
-    full, rows, hs = [t.prompt_ids + t.ids for t in traces.itertuples()], [None] * len(traces), [None] * len(traces)
+    full, rows = [t.prompt_ids + t.ids for t in traces.itertuples()], [None] * len(traces)
+    hs, ss = [None] * len(traces), [None] * len(traces)
     for batch in batches([len(s) for s in full], E.batch_tokens):
         ids_BL, mask_BL = padded([full[k] for k in batch], device)
         P_B = torch.tensor([len(traces.prompt_ids.iloc[k]) for k in batch], device=device)
@@ -39,11 +43,17 @@ def chunk_rows(model, tok, traces: pd.DataFrame, E, device) -> tuple[pd.DataFram
                               if E.attention else {}))
             if E.heads:
                 hs[k] = {n: r[f"head_{n}"][b, :P + T].to("cpu", torch.float16) for n in ("acc", "mean", "dist")}
-    df = pd.DataFrame(rows)
-    if not E.heads:
-        return df, {}
+            if E.states:
+                ss[k] = {"h": r["h"][0, b, P:P + T].to("cpu", torch.float16),
+                         "q_attn": torch.stack([r[n][b, P:P + T] for n in ("attn_entropy", "attn_prompt", "attn_recent")], -1).to("cpu", torch.float16)}
+    df, out = pd.DataFrame(rows), {}
     df["P"], df["offset"] = [len(t.prompt_ids) for t in traces.itertuples()], np.cumsum([0] + [len(s) for s in full[:-1]])
-    return df, {n: torch.cat([h[n] for h in hs]) for n in ("acc", "mean", "dist")}
+    df["s_offset"] = np.cumsum([0] + [len(t.ids) for t in traces.itertuples()][:-1])
+    if E.heads:
+        out["heads"] = {n: torch.cat([h[n] for h in hs]) for n in ("acc", "mean", "dist")}
+    if E.states:
+        out["states"] = {n: torch.cat([x[n] for x in ss]) for n in ("h", "q_attn")}
+    return df, out
 
 
 def run(cfg):
@@ -60,14 +70,14 @@ def run(cfg):
         f = out / "entropy" / f"s{cfg.shard:03d}_c{c:03d}.parquet"
         if f.exists():
             continue
-        model = model or load_model(cfg.model.path, attn_implementation="eager" if E.attention or E.heads else "sdpa").to(device)
+        model = model or load_model(cfg.model.path, attn_implementation="eager" if E.attention or E.heads or E.states else "sdpa").to(device)
         t0 = time.time()
-        df, heads = chunk_rows(model, tok, traces.iloc[c * E.chunk_traces:(c + 1) * E.chunk_traces], E, device)
-        if heads:
-            (out / "heads").mkdir(exist_ok=True)
-            tmp = out / "heads" / f"{f.stem}.safetensors.tmp"
-            save_file(heads, tmp)
-            tmp.rename(out / "heads" / f"{f.stem}.safetensors")
+        df, tensors = chunk_rows(model, tok, traces.iloc[c * E.chunk_traces:(c + 1) * E.chunk_traces], E, device)
+        for kind, t in tensors.items():
+            (out / kind).mkdir(exist_ok=True)
+            tmp = out / kind / f"{f.stem}.safetensors.tmp"
+            save_file(t, tmp)
+            tmp.rename(out / kind / f"{f.stem}.safetensors")
         write(df, f)
         print(f"[entropy] shard {cfg.shard} chunk {c + 1}/{n_chunks}: {time.time() - t0:.0f}s", flush=True)
     (out / "entropy" / f"s{cfg.shard:03d}.done").touch()

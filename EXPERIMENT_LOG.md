@@ -63,6 +63,7 @@ HYPOTHESIS: it is shown that models can effectively encode the predicted next st
     - 2026-11-26 11:20 `spr-attn-poc`: check for high-attention token artifacts a la H2O
     - 2026-11-26 11:56 `spr-attn-reg-poc`: H2O accumulated attention probe across each head with prompt tokens included (faithful to the original setup), but regularised by the length of the sequence that token could see
 - 2026-11-26 18:02 `spr-attn-split-tests`: same three attribution ablations as above, but targeting chunks and tokens that are split by high-attention tokens at a particular threshold instead; attribute both on samples of specific tokens, as well as samples of chunks delineated on high attention
+- 2026-11-26 23:43 `spr-attn-hidden-state-probe`: now that attn is proven causal, capture last-layer hidden states and see if it's possible to predict causality in an SPR-style method
 
 **GOAL: establish that there are causal relationships between certain tokens and answer correctness.** If causal relationships do exist, further work determining the direction of the relationship and better credit assignment can progress.
 
