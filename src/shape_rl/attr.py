@@ -96,6 +96,16 @@ def shapley_sets(units, rng, sizes, max_windows: int, n_sets: int) -> list[tuple
     return out
 
 
+def prefix_sets(units, rng, n_chunks: int) -> list[tuple[list[int], list[int]]]:
+    """Truncations for chunk advantages: n_chunks random chunk indices i; for each i and i - 1, keep the response up to the end
+    of that chunk (b = -1: no response) and remove the rest. credit(i) = P(correct | through chunk i) - P(correct | through i - 1);
+    the full response (b = last chunk) is the reference row. -> [(starts, sizes)]"""
+    T, ends = sum(n for _, n in units), np.cumsum([n for _, n in units])
+    idx = rng.choice(len(units), min(n_chunks, len(units)), replace=False)
+    keep = sorted({b for i in idx.tolist() for b in (i, i - 1)})
+    return [([int(e)], [int(T - e)]) for e in (0 if b < 0 else ends[b] for b in keep) if T - e > 0]
+
+
 def kept(T: int, starts, sizes) -> np.ndarray:
     keep_T = np.ones(T, bool)
     for s, w in zip(starts, sizes):

@@ -1,0 +1,3 @@
+# Chunk advantages (chunkattr-causal-advantage): P(correct) after truncating the response at chunk ends (attr.prefix_sets).
+defaults: [_base, _self_]
+sets: {_target_: shape_rl.attr.prefix_sets, _partial_: true, n_chunks: 16}

@@ -189,3 +189,11 @@ def test_check_config_ignores_batch_tokens(cfg_factory, tmp_path):
     check_config(tmp_path, cfg_factory("attr", overrides=[*base, "attr.batch_tokens=1024", "shard=2"]))
     with pytest.raises(FileExistsError):
         check_config(tmp_path, cfg_factory("attr", overrides=[*base, "attr.chunk_traces=2"]))
+
+
+def test_prefix_sets():
+    U = [(0, 3), (3, 2), (5, 4)]  # T = 9
+    out = attr.prefix_sets(U, np.random.default_rng(0), n_chunks=3)
+    assert out == [([0], [9]), ([3], [6]), ([5], [4])]  # through chunk -1, 0, 1; chunk 2 = the full response (reference)
+    for st, sz in attr.prefix_sets(U, np.random.default_rng(1), n_chunks=1):
+        assert st[0] + sz[0] == 9 and st[0] in (0, 3, 5)

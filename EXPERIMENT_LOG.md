@@ -64,6 +64,8 @@ HYPOTHESIS: it is shown that models can effectively encode the predicted next st
     - 2026-11-26 11:56 `spr-attn-reg-poc`: H2O accumulated attention probe across each head with prompt tokens included (faithful to the original setup), but regularised by the length of the sequence that token could see
 - 2026-11-26 18:02 `spr-attn-split-tests`: same three attribution ablations as above, but targeting chunks and tokens that are split by high-attention tokens at a particular threshold instead; attribute both on samples of specific tokens, as well as samples of chunks delineated on high attention
 - 2026-11-26 23:43 `spr-attn-hidden-state-probe`: now that attn is proven causal, capture last-layer hidden states and see if it's possible to predict causality in an SPR-style method
+- 2026-11-27 13:19 `chunkattr-causal-advantage`: at each rollout, sample a random set of indices of chunks; for each of the chunk indices i, calculate the credit of that chunk as P(correct answer at chunk i) - P(correct answer at chunk i-1), the difference before and after having reasoned through that chunk; probes should use both direct generative probes as well as logprob-based probes (looking at the logprobs of the answer sequence to see the distribution of correct answer); chunks will continue to be decided by paragraphs/newlines
+
 
 **GOAL: establish that there are causal relationships between certain tokens and answer correctness.** If causal relationships do exist, further work determining the direction of the relationship and better credit assignment can progress.
 
