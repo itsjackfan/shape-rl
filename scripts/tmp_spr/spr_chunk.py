@@ -34,6 +34,8 @@ p.add_argument("--lam", type=float, default=1.0)       # weight of the advantage
 p.add_argument("--Z", type=int, default=256)
 p.add_argument("--bs", type=int, default=256)
 p.add_argument("--ema", type=float, default=0.99)
+p.add_argument("--lr", type=float, default=3e-4)
+p.add_argument("--wd", type=float, default=0.01)
 p.add_argument("--adv", default="chunkattr-causal-advantage/paragraphs-all")
 p.add_argument("--states", default="chunkattr-adv-probe/all-mixed")
 p.add_argument("--tag", default="all-mixed")
@@ -64,9 +66,12 @@ def data():
 
 X, y, base, grp = data()
 tr_i, te_i = next(GroupShuffleSplit(1, test_size=0.2, random_state=0).split(y, y, grp))
+fi, vi = next(GroupShuffleSplit(1, test_size=0.15, random_state=1).split(tr_i, y[tr_i], grp[tr_i]))
+fit_i, val_i = tr_i[fi], tr_i[vi]  # the encoder trains on fit_i; the best epoch is chosen on val_i; test_i is reported
 mu, sd = X[tr_i].reshape(-1, X.shape[-1]).mean(0), X[tr_i].reshape(-1, X.shape[-1]).std(0) + 1e-6
 X = (X - mu) / sd
 lab_tr, lab_te = tr_i[y[tr_i] >= 0], te_i[y[te_i] >= 0]
+lab_fit, lab_val = fit_i[y[fit_i] >= 0], val_i[y[val_i] >= 0]
 print(f"examples {len(y)} (labelled train {len(lab_tr)}, test {len(lab_te)}); test classes {np.bincount(y[lab_te], minlength=3).tolist()}", flush=True)
 
 
@@ -76,10 +81,10 @@ def score(P, yt):
             "balanced_accuracy": float(balanced_accuracy_score(yt, P.argmax(1)))}
 
 
-def logistic(Ftr, Fte, wide):
+def logistic(Ftr, Fte, wide, ytr=None, yte=None):
     m = make_pipeline(StandardScaler(), PCA(64), LogisticRegression(C=0.1, max_iter=3000, class_weight="balanced")) if wide else \
         make_pipeline(StandardScaler(), LogisticRegression(max_iter=3000, class_weight="balanced"))
-    return score(m.fit(Ftr, y[lab_tr]).predict_proba(Fte), y[lab_te])
+    return score(m.fit(Ftr, y[lab_tr] if ytr is None else ytr).predict_proba(Fte), y[lab_te] if yte is None else yte)
 
 
 R = {"baseline_raw_states": logistic(X[lab_tr, :2].reshape(len(lab_tr), -1), X[lab_te, :2].reshape(len(lab_te), -1), True)}
@@ -91,8 +96,8 @@ D, Z = X.shape[-1], args.Z
 mlp = lambda i, o: torch.nn.Sequential(torch.nn.Linear(i, 1024), torch.nn.GELU(), torch.nn.Dropout(0.1), torch.nn.Linear(1024, o))
 f, g, q, c = mlp(2 * D, Z).to(dev), mlp(Z, Z).to(dev), mlp(Z, Z).to(dev), torch.nn.Linear(Z, 3).to(dev)
 f_ema = mlp(2 * D, Z).to(dev); f_ema.load_state_dict(f.state_dict()); f_ema.requires_grad_(False)
-opt = torch.optim.AdamW([*f.parameters(), *g.parameters(), *q.parameters(), *c.parameters()], lr=3e-4, weight_decay=0.01)
-w = torch.tensor(len(lab_tr) / (3 * np.bincount(y[lab_tr], minlength=3).clip(1)), dtype=torch.float32, device=dev)
+opt = torch.optim.AdamW([*f.parameters(), *g.parameters(), *q.parameters(), *c.parameters()], lr=args.lr, weight_decay=args.wd)
+w = torch.tensor(len(lab_fit) / (3 * np.bincount(y[lab_fit], minlength=3).clip(1)), dtype=torch.float32, device=dev)
 Xt = torch.tensor(X, device=dev); yt = torch.tensor(y, device=dev)
 past_cur = lambda idx: Xt[idx, :2].flatten(1)   # [B, 2D]
 cur_next = lambda idx: Xt[idx, 1:].flatten(1)
@@ -101,8 +106,8 @@ R["epochs"] = []
 for ep in range(args.epochs):
     f.train(); g.train(); q.train()
     tot_s, tot_h, n = 0.0, 0.0, 0
-    for k in range(0, len(tr_i), args.bs):
-        idx = torch.tensor(rng.permutation(tr_i)[:args.bs], device=dev)
+    for k in range(0, len(fit_i), args.bs):
+        idx = torch.tensor(rng.permutation(fit_i)[:args.bs], device=dev)
         u_BZ = g(f(past_cur(idx)))
         with torch.no_grad():
             tgt_BZ = f_ema(cur_next(idx))
@@ -119,10 +124,19 @@ for ep in range(args.epochs):
     with torch.no_grad():
         U = lambda ix: g(f(past_cur(torch.tensor(ix, device=dev))))
         head = score(c(U(lab_te)).softmax(-1).cpu().numpy(), y[lab_te])
-        rd = logistic(U(lab_tr).cpu().numpy(), U(lab_te).cpu().numpy(), False)
-    R["epochs"].append({"epoch": ep + 1, "spr_loss": tot_s / n, "head_loss": tot_h / n, "head": head, "readout": rd})
+        head_val = score(c(U(lab_val)).softmax(-1).cpu().numpy(), y[lab_val])
+        uf = U(lab_fit).cpu().numpy()
+        rd = logistic(uf, U(lab_te).cpu().numpy(), False, y[lab_fit], y[lab_te])
+        rd_val = logistic(uf, U(lab_val).cpu().numpy(), False, y[lab_fit], y[lab_val])
+    R["epochs"].append({"epoch": ep + 1, "spr_loss": tot_s / n, "head_loss": tot_h / n, "head": head, "readout": rd,
+                        "head_val": head_val, "readout_val": rd_val})
     print(f"epoch {ep + 1}: spr {tot_s / n:.4f} head {tot_h / n:.4f} | head: macro AUROC {head['macro_auroc']:.3f} (neg {head['auroc_negative']:.3f} "
           f"neu {head['auroc_neutral']:.3f} pos {head['auroc_positive']:.3f}) bal acc {head['balanced_accuracy']:.3f} | readout on u: "
-          f"macro AUROC {rd['macro_auroc']:.3f}", flush=True)
+          f"macro AUROC {rd['macro_auroc']:.3f} | val: head {head_val['macro_auroc']:.3f} readout {rd_val['macro_auroc']:.3f}", flush=True)
+key = "head" if args.lam > 0 else "readout"  # the untrained head is meaningless at lam = 0
+best = max(R["epochs"], key=lambda e: e[f"{key}_val"]["macro_auroc"])
+R["selected"] = {"by": f"{key}_val", "epoch": best["epoch"], "test": best[key], "val": best[f"{key}_val"]}
+print(f"selected epoch {best['epoch']} by validation {key}: test macro AUROC {best[key]['macro_auroc']:.3f} "
+      f"(neg {best[key]['auroc_negative']:.3f} neu {best[key]['auroc_neutral']:.3f} pos {best[key]['auroc_positive']:.3f})", flush=True)
 if not args.smoke:
-    (ROOT / "spr-compile" / f"spr_chunk_{args.tag}_lam{args.lam}.json").write_text(json.dumps(R, indent=1))
+    (ROOT / "spr-compile" / f"spr_chunk_{args.tag}_lam{args.lam}_lr{args.lr}.json").write_text(json.dumps(R, indent=1))

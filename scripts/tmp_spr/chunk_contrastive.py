@@ -32,6 +32,8 @@ p.add_argument("--epochs", type=int, default=20)
 p.add_argument("--steps", type=int, default=200)          # steps per epoch
 p.add_argument("--per_class", type=int, default=64)       # batch = 3 * per_class
 p.add_argument("--tau", type=float, default=0.1)
+p.add_argument("--lr", type=float, default=3e-4)
+p.add_argument("--wd", type=float, default=0.01)
 p.add_argument("--max_tok", type=int, default=256)
 p.add_argument("--input", choices=["tokens", "states"], default="tokens")
 p.add_argument("--adv", default="chunkattr-causal-advantage/paragraphs-all")
@@ -160,6 +162,8 @@ def readout(Ztr, ytr, Zte, yte):
 
 toks, y, grp = chunks()
 tr_i, te_i = next(GroupShuffleSplit(1, test_size=0.2, random_state=0).split(y, y, grp))
+fi, vi = next(GroupShuffleSplit(1, test_size=0.15, random_state=1).split(tr_i, y[tr_i], grp[tr_i]))
+fit_i, val_i = tr_i[fi], tr_i[vi]  # the encoder trains on fit_i; the best epoch is chosen on val_i; te_i is reported
 print(f"chunks {len(y)} (train {len(tr_i)}, test {len(te_i)}); test classes {np.bincount(y[te_i], minlength=3).tolist()}", flush=True)
 if args.input == "states":
     toks = (toks - toks[tr_i].mean(0)) / (toks[tr_i].std(0) + 1e-6)
@@ -172,8 +176,8 @@ else:
     bag = lambda idx: np.stack([emb[torch.tensor(toks[i][:args.max_tok])].mean(0).numpy() for i in idx])
     R = {"baseline_mean_frozen_embedding": readout(bag(tr_i), y[tr_i], bag(te_i), y[te_i]), "epochs": []}
     print("baseline (mean frozen embedding):", json.dumps(R["baseline_mean_frozen_embedding"]), flush=True)
-opt = torch.optim.AdamW([q for q in f.parameters() if q.requires_grad], lr=3e-4, weight_decay=0.01)
-by = [tr_i[y[tr_i] == k] for k in range(3)]
+opt = torch.optim.AdamW([q for q in f.parameters() if q.requires_grad], lr=args.lr, weight_decay=args.wd)
+by = [fit_i[y[fit_i] == k] for k in range(3)]
 rng = np.random.default_rng(0)
 for ep in range(args.epochs):
     tot = 0.0
@@ -182,9 +186,15 @@ for ep in range(args.epochs):
         loss = supcon(f(*batch(idx, toks)), torch.tensor(y[idx], device=dev), args.tau)
         opt.zero_grad(); loss.backward(); opt.step()
         tot += loss.item()
-    m = readout(encode(f, tr_i, toks), y[tr_i], encode(f, te_i, toks), y[te_i])
-    R["epochs"].append({"epoch": ep + 1, "train_loss": tot / args.steps, **m})
+    zf = encode(f, fit_i, toks)
+    m = readout(zf, y[fit_i], encode(f, te_i, toks), y[te_i])
+    mv = readout(zf, y[fit_i], encode(f, val_i, toks), y[val_i])
+    R["epochs"].append({"epoch": ep + 1, "train_loss": tot / args.steps, **m, "val": mv})
     print(f"epoch {ep + 1}: loss {tot / args.steps:.4f} | test balanced acc {m['balanced_accuracy']:.3f} macro AUROC {m['macro_auroc']:.3f} "
           f"(neg {m['auroc_negative']:.3f} neu {m['auroc_neutral']:.3f} pos {m['auroc_positive']:.3f}) | 10-NN bal acc {m['knn10_balanced_accuracy']:.3f}", flush=True)
+best = max(R["epochs"], key=lambda e: e["val"]["macro_auroc"])
+R["selected"] = {"epoch": best["epoch"], "test": {k: v for k, v in best.items() if k not in ("val", "epoch", "train_loss")}, "val": best["val"]}
+print(f"selected epoch {best['epoch']} by validation: test macro AUROC {best['macro_auroc']:.3f} (neg {best['auroc_negative']:.3f} "
+      f"neu {best['auroc_neutral']:.3f} pos {best['auroc_positive']:.3f}) balanced acc {best['balanced_accuracy']:.3f}", flush=True)
 if not args.smoke:
-    (ROOT / "spr-compile" / f"chunk_contrastive_{args.input}_{args.tag}.json").write_text(json.dumps(R, indent=1))
+    (ROOT / "spr-compile" / f"chunk_contrastive_{args.input}_{args.tag}_lr{args.lr}.json").write_text(json.dumps(R, indent=1))
