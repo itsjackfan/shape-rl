@@ -179,3 +179,13 @@ def test_score_units(tmp_path):
     rnd = attr.ScoreUnits(str(tmp_path), "exp/src", "entropy", "random", q=0.9)(None, r, "a")
     assert len(rnd) == 2 and all(w == 1 and 0 <= s < 6 for s, w in rnd)
     assert attr.ScoreUnits(str(tmp_path), "exp/src", "attention", "tokens", q=0.9)(None, r, "a") == [(3, 1)]
+
+
+def test_check_config_ignores_batch_tokens(cfg_factory, tmp_path):
+    from shape_rl.rollout import check_config
+
+    base = ["model=tiny", "attr.data=d"]
+    check_config(tmp_path, cfg_factory("attr", overrides=base))
+    check_config(tmp_path, cfg_factory("attr", overrides=[*base, "attr.batch_tokens=1024", "shard=2"]))
+    with pytest.raises(FileExistsError):
+        check_config(tmp_path, cfg_factory("attr", overrides=[*base, "attr.chunk_traces=2"]))
