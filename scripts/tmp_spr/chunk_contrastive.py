@@ -6,6 +6,9 @@ Held-out test = 20% of prompts. Each epoch: a logistic readout fit on train z, s
 AUROC per class, positive-vs-rest AUROC), plus 10-NN accuracy. Baseline: the same readout on the mean frozen embedding.
   python scripts/tmp_spr/chunk_contrastive.py            (GPU; ~minutes)
   python scripts/tmp_spr/chunk_contrastive.py --smoke    (tiny model, random chunks: checks the loop)
+--input states: instead of the chunk's tokens, the frozen last-layer state before the chunk (after r_{a-1}) and after its last
+token (r_{a+w-1}), from an entropy run with states=true (--states_run); encoder = MLP on [before, end, end - before]. Chunks that
+open the response (a = 0) are left out (the state before them is not stored). Baseline: the readout on raw [before, end].
 Shapes: B batch, L tokens per chunk, E embedding size of the LM, D model width, Z output size."""
 import argparse
 import json
@@ -30,6 +33,8 @@ p.add_argument("--steps", type=int, default=200)          # steps per epoch
 p.add_argument("--per_class", type=int, default=64)       # batch = 3 * per_class
 p.add_argument("--tau", type=float, default=0.1)
 p.add_argument("--max_tok", type=int, default=256)
+p.add_argument("--input", choices=["tokens", "states"], default="tokens")
+p.add_argument("--states_run", default="spr/chunkattr-adv-probe")
 args = p.parse_args()
 dev = "cuda" if torch.cuda.is_available() else "cpu"
 ROOT = Path("/n/netscratch/ydu_lab/Lab/jfan425/shape-rl/outputs/spr")
@@ -61,6 +66,8 @@ def chunks():
         n = 600
         y = rng.integers(0, 3, n)
         toks = [list(rng.integers(0, 50, rng.integers(5, 40)) + 50 * y_) for y_ in y]  # class-dependent ids: learnable
+        if args.input == "states":
+            toks = (rng.normal(size=(n, 32)) + np.eye(3, 32)[y] * 2).astype(np.float32)  # class-shifted states
         return toks, y, rng.integers(0, 60, n).astype(str)
     from omegaconf import OmegaConf
     from transformers import AutoTokenizer
@@ -72,7 +79,32 @@ def chunks():
     cfg = OmegaConf.load(ROOT / "chunkattr-causal-advantage" / "paragraphs" / "config.yaml")
     tok = AutoTokenizer.from_pretrained(MODEL)
     tr = {t.trace_id: cut_before_box(tok, t.ids) for t in load_traces(OmegaConf.merge(cfg, {"shard": 0, "num_shards": 1}), cfg.attr).itertuples()}
-    return [tr[t][a:a + w] for t, a, w in zip(C.trace_id, C.a, C.w)], C.y.values, C.prompt_id.values
+    if args.input == "tokens":
+        return [tr[t][a:a + w] for t, a, w in zip(C.trace_id, C.a, C.w)], C.y.values, C.prompt_id.values
+    import glob
+
+    from safetensors.numpy import load_file
+
+    C = C[C.a >= 1].reset_index(drop=True)
+    H, want = {}, set(C.trace_id)
+    sd = ROOT.parent / args.states_run
+    for fp in sorted(glob.glob(f"{sd}/entropy/s*_c*.parquet")):
+        d = pd.read_parquet(fp, columns=["trace_id", "T", "s_offset"])
+        h = load_file(sd / "states" / f"{Path(fp).stem}.safetensors")["h"]
+        H |= {r.trace_id: h[r.s_offset:r.s_offset + r.T] for r in d[d.trace_id.isin(want)].itertuples()}
+    C = C[C.trace_id.isin(H.keys())].reset_index(drop=True)
+    X = np.stack([np.r_[H[t][a - 1], H[t][a + w - 1]] for t, a, w in zip(C.trace_id, C.a, C.w)]).astype(np.float32)
+    return X, C.y.values, C.prompt_id.values
+
+
+class StateEncoder(torch.nn.Module):
+    def __init__(self, D2, Z=256):
+        super().__init__()
+        self.net = torch.nn.Sequential(torch.nn.Linear(D2 // 2 * 3, 1024), torch.nn.GELU(), torch.nn.Dropout(0.1), torch.nn.Linear(1024, Z))
+
+    def forward(self, x_BD2):
+        h0, h1 = x_BD2.chunk(2, -1)
+        return F.normalize(self.net(torch.cat([h0, h1, h1 - h0], -1)), dim=-1)
 
 
 class Encoder(torch.nn.Module):
@@ -102,6 +134,8 @@ def supcon(z_BZ, y_B, tau):
 
 
 def batch(idx, toks):
+    if args.input == "states":
+        return (torch.tensor(toks[idx], device=dev),)
     L = min(args.max_tok, max(len(toks[i]) for i in idx))
     ids_BL, mask_BL = torch.zeros(len(idx), L, dtype=torch.long), torch.zeros(len(idx), L, dtype=torch.bool)
     for b, i in enumerate(idx):
@@ -130,11 +164,17 @@ def readout(Ztr, ytr, Zte, yte):
 toks, y, grp = chunks()
 tr_i, te_i = next(GroupShuffleSplit(1, test_size=0.2, random_state=0).split(y, y, grp))
 print(f"chunks {len(y)} (train {len(tr_i)}, test {len(te_i)}); test classes {np.bincount(y[te_i], minlength=3).tolist()}", flush=True)
-emb = embed_table(MODEL)
-f = Encoder(emb).to(dev)
-bag = lambda idx: np.stack([emb[torch.tensor(toks[i][:args.max_tok])].mean(0).numpy() for i in idx])
-R = {"baseline_mean_frozen_embedding": readout(bag(tr_i), y[tr_i], bag(te_i), y[te_i]), "epochs": []}
-print("baseline (mean frozen embedding):", json.dumps(R["baseline_mean_frozen_embedding"]), flush=True)
+if args.input == "states":
+    toks = (toks - toks[tr_i].mean(0)) / (toks[tr_i].std(0) + 1e-6)
+    f = StateEncoder(toks.shape[1]).to(dev)
+    R = {"baseline_raw_states": readout(toks[tr_i], y[tr_i], toks[te_i], y[te_i]), "epochs": []}
+    print("baseline (raw states before + end):", json.dumps(R["baseline_raw_states"]), flush=True)
+else:
+    emb = embed_table(MODEL)
+    f = Encoder(emb).to(dev)
+    bag = lambda idx: np.stack([emb[torch.tensor(toks[i][:args.max_tok])].mean(0).numpy() for i in idx])
+    R = {"baseline_mean_frozen_embedding": readout(bag(tr_i), y[tr_i], bag(te_i), y[te_i]), "epochs": []}
+    print("baseline (mean frozen embedding):", json.dumps(R["baseline_mean_frozen_embedding"]), flush=True)
 opt = torch.optim.AdamW([q for q in f.parameters() if q.requires_grad], lr=3e-4, weight_decay=0.01)
 by = [tr_i[y[tr_i] == k] for k in range(3)]
 rng = np.random.default_rng(0)
@@ -150,4 +190,4 @@ for ep in range(args.epochs):
     print(f"epoch {ep + 1}: loss {tot / args.steps:.4f} | test balanced acc {m['balanced_accuracy']:.3f} macro AUROC {m['macro_auroc']:.3f} "
           f"(neg {m['auroc_negative']:.3f} neu {m['auroc_neutral']:.3f} pos {m['auroc_positive']:.3f}) | 10-NN bal acc {m['knn10_balanced_accuracy']:.3f}", flush=True)
 if not args.smoke:
-    (ROOT / "spr-compile" / "chunk_contrastive.json").write_text(json.dumps(R, indent=1))
+    (ROOT / "spr-compile" / f"chunk_contrastive_{args.input}.json").write_text(json.dumps(R, indent=1))
