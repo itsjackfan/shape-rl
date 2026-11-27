@@ -34,6 +34,9 @@ p.add_argument("--lam", type=float, default=1.0)       # weight of the advantage
 p.add_argument("--Z", type=int, default=256)
 p.add_argument("--bs", type=int, default=256)
 p.add_argument("--ema", type=float, default=0.99)
+p.add_argument("--adv", default="chunkattr-causal-advantage/paragraphs-all")
+p.add_argument("--states", default="chunkattr-adv-probe/all-mixed")
+p.add_argument("--tag", default="all-mixed")
 args = p.parse_args()
 dev = "cuda" if torch.cuda.is_available() else "cpu"
 ROOT = Path("/n/netscratch/ydu_lab/Lab/jfan425/shape-rl/outputs/spr")
@@ -42,7 +45,7 @@ torch.manual_seed(0)
 
 
 def data():
-    """-> X [N, 3, D] = (h_end(i-1), h_end(i), h_end(i+1)), y [N] next-chunk class (-1 = not scored), position + P(after) [N, 2], groups."""
+    """-> X [N, 3, D] = (h_end(i-1), h_end(i), h_end(i+1)), y [N] next-chunk class (-1 = not scored), position + P(before) [N, 2], groups."""
     if args.smoke:
         rng = np.random.default_rng(0)
         N, D = 3000, 32
@@ -50,41 +53,14 @@ def data():
         X = rng.normal(size=(N, 3, D)).astype(np.float32)
         X[:, 1, :3] += 2 * np.eye(3)[y.clip(0)] * (y >= 0)[:, None]   # the current state hints at the next class
         return X, y, rng.normal(size=(N, 2)), rng.integers(0, 100, N).astype(str)
-    from omegaconf import OmegaConf
-    from safetensors.numpy import load_file
-    from transformers import AutoTokenizer
+    import sys
 
-    from shape_rl.attr import cut_before_box, text_units
-    from shape_rl.belief import load_traces
+    sys.path.insert(0, "scripts/tmp_spr")
+    from chunkdata import load
 
-    D_ = ROOT / "chunkattr-causal-advantage" / "paragraphs"
-    cfg = OmegaConf.load(D_ / "config.yaml")
-    tok = AutoTokenizer.from_pretrained(cfg.model.path)
-    tr = {t.trace_id: t for t in load_traces(OmegaConf.merge(cfg, {"shard": 0, "num_shards": 1}), cfg.attr).itertuples()}
-    H = {}
-    sd = ROOT / "chunkattr-adv-probe"
-    for fp in sorted(glob.glob(f"{sd}/entropy/s*_c*.parquet")):
-        d = pd.read_parquet(fp, columns=["trace_id", "T", "s_offset"])
-        h = load_file(sd / "states" / f"{Path(fp).stem}.safetensors")["h"]
-        H |= {r.trace_id: h[r.s_offset:r.s_offset + r.T] for r in d.itertuples()}
-    df = pd.concat(map(pd.read_parquet, sorted(glob.glob(f"{D_}/attr/s*_c*.parquet"))), ignore_index=True)
-    X, Y, B, G = [], [], [], []
-    for tid, g in df.groupby("trace_id"):
-        if tid not in H:
-            continue
-        t = tr[tid]
-        U = text_units(tok, cut_before_box(tok, t.ids), "\n\n"); ends = np.cumsum([n for _, n in U]); T = int(ends[-1])
-        at = {T: g[g.starts.map(len) == 0].iloc[0].p_correct} | {int(s[0]): pc for s, pc in zip(g.starts, g.p_correct) if len(s)}
-        bpos = {-1: 0, **{b: int(e) for b, e in enumerate(ends)}}
-        h = H[tid]
-        for i in range(1, len(U) - 1):  # chunk i has a predecessor and a successor
-            nxt = i + 1
-            A = at[bpos[nxt]] - at[bpos[i]] if bpos[nxt] in at and bpos[i] in at else np.nan
-            y = -1 if np.isnan(A) else 0 if A <= -.25 else 1 if abs(A) <= .05 else 2 if A >= .25 else -1
-            X.append(np.stack([h[ends[i - 1] - 1], h[ends[i] - 1], h[ends[nxt] - 1]]))
-            Y.append(y); B.append([(i + 1) / len(U), at.get(bpos[i], np.nan)]); G.append(t.prompt_id)
-    return np.stack(X).astype(np.float32), np.array(Y), np.array(B, float), np.array(G)
-
+    C, hb, he, hn = load(args.adv, args.states)
+    m = C.has_next.values
+    return np.stack([hb, he, hn], 1)[m], C.y_next.values[m], C[["rel1", "p_before"]].values[m], C.prompt_id.values[m]
 
 X, y, base, grp = data()
 tr_i, te_i = next(GroupShuffleSplit(1, test_size=0.2, random_state=0).split(y, y, grp))
@@ -108,8 +84,8 @@ def logistic(Ftr, Fte, wide):
 
 R = {"baseline_raw_states": logistic(X[lab_tr, :2].reshape(len(lab_tr), -1), X[lab_te, :2].reshape(len(lab_te), -1), True)}
 bb = np.nan_to_num(base, nan=np.nanmean(base[:, 1]))
-R["baseline_position_P_after"] = logistic(bb[lab_tr], bb[lab_te], False)
-print("baseline raw states:", json.dumps(R["baseline_raw_states"]), "\nbaseline position + P(after):", json.dumps(R["baseline_position_P_after"]), flush=True)
+R["baseline_position_P_before"] = logistic(bb[lab_tr], bb[lab_te], False)
+print("baseline raw states:", json.dumps(R["baseline_raw_states"]), "\nbaseline position + P(before):", json.dumps(R["baseline_position_P_before"]), flush=True)
 
 D, Z = X.shape[-1], args.Z
 mlp = lambda i, o: torch.nn.Sequential(torch.nn.Linear(i, 1024), torch.nn.GELU(), torch.nn.Dropout(0.1), torch.nn.Linear(1024, o))
@@ -149,4 +125,4 @@ for ep in range(args.epochs):
           f"neu {head['auroc_neutral']:.3f} pos {head['auroc_positive']:.3f}) bal acc {head['balanced_accuracy']:.3f} | readout on u: "
           f"macro AUROC {rd['macro_auroc']:.3f}", flush=True)
 if not args.smoke:
-    (ROOT / "spr-compile" / f"spr_chunk_lam{args.lam}.json").write_text(json.dumps(R, indent=1))
+    (ROOT / "spr-compile" / f"spr_chunk_{args.tag}_lam{args.lam}.json").write_text(json.dumps(R, indent=1))

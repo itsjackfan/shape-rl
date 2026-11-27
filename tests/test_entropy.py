@@ -105,3 +105,22 @@ def test_entropy_states_smoke(cfg_factory, monkeypatch):
 
 def torch_finite(st):
     return all(v.float().isfinite().all() for v in st.values())
+
+
+@pytest.mark.slow
+def test_entropy_sparse_states_smoke(cfg_factory, monkeypatch):
+    from safetensors.torch import load_file
+    from transformers import AutoTokenizer
+
+    monkeypatch.setattr(datasets, "load_dataset", lambda path, *a, **k: datasets.Dataset.from_dict(RAW[path]))
+    rcfg = cfg_factory("rollout", overrides=["model=tiny", "rollout.samples=4", "rollout.max_correct=0", "rollout.max_incorrect=0"])
+    rollout.run(rcfg, engine=FakeEngine(AutoTokenizer.from_pretrained(rcfg.model.path)))
+    cfg = cfg_factory("entropy", overrides=["model=tiny", "ablation=abl-sparse", "entropy.data=test-exp/abl", "entropy.batch_tokens=256",
+                                            "entropy.states=true", "entropy.state_sep=' '"])
+    entropy.run(cfg)
+    out = entropy.paths.run_dir(cfg)
+    for f in sorted((out / "entropy").glob("s000_c*.parquet")):
+        df, st = pd.read_parquet(f), load_file(out / "states" / f"{f.stem}.safetensors")
+        n = df.s_pos.map(len)
+        assert st["h"].shape[0] == n.sum() and (df.s_offset.values == np.r_[0, np.cumsum(n.values)[:-1]]).all()
+        assert all(0 <= min(p) and max(p) < T for p, T in zip(df.s_pos, df["T"]))

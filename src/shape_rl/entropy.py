@@ -8,7 +8,9 @@ dist = over the head's distance baseline) -> heads/<chunk>.safetensors [N, F, H]
 rows hold offset (first row of the trace) and P (prompt length).
 entropy.states: post-norm last-layer state after each response token r_t (the state that predicts r_{t+1}) and that position's
 query attention stats (entropy, mass on the prompt, mass on the last 32 keys; per full-attention layer) -> states/<chunk>.safetensors
-h [N, D], q_attn [N, F, 3] (float16, N = sum of response lengths); rows hold s_offset.
+h [N, D], q_attn [N, F, 3] (float16, N = sum of response lengths); rows hold s_offset. entropy.state_sep (e.g. "\n\n"): keep only
+the states at the last token of each such unit of the response cut before its final \\boxed (attr.text_units); rows then hold
+s_pos, the response positions kept (N = sum of their counts).
 Shapes: B batch, L padded length, F full-attention layers, H heads, D hidden size."""
 import time
 from pathlib import Path
@@ -20,10 +22,12 @@ import torch
 from safetensors.torch import save_file
 
 from shape_rl import paths
-from shape_rl.attr import cut_before_box
+from shape_rl.attr import cut_before_box, text_units
 from shape_rl.belief import batches, load_traces, padded
 from shape_rl.hidden import load_model, trace_pass
 from shape_rl.rollout import check_config, write
+
+SEPS = {"paragraphs": "\n\n", "lines": "\n"}  # names for state_sep (a Hydra override cannot carry a newline)
 
 
 def chunk_rows(model, tok, traces: pd.DataFrame, E, device) -> tuple[pd.DataFrame, dict]:
@@ -44,11 +48,17 @@ def chunk_rows(model, tok, traces: pd.DataFrame, E, device) -> tuple[pd.DataFram
             if E.heads:
                 hs[k] = {n: r[f"head_{n}"][b, :P + T].to("cpu", torch.float16) for n in ("acc", "mean", "dist")}
             if E.states:
-                ss[k] = {"h": r["h"][0, b, P:P + T].to("cpu", torch.float16),
-                         "q_attn": torch.stack([r[n][b, P:P + T] for n in ("attn_entropy", "attn_prompt", "attn_recent")], -1).to("cpu", torch.float16)}
+                keep = np.arange(T) if not E.state_sep else \
+                    np.cumsum([n for _, n in text_units(tok, cut_before_box(tok, tr.ids), SEPS.get(E.state_sep, E.state_sep))]) - 1
+                ix = torch.as_tensor(P + keep, device=device)
+                ss[k] = {"h": r["h"][0, b, ix].to("cpu", torch.float16), "pos": keep,
+                         "q_attn": torch.stack([r[n][b, ix] for n in ("attn_entropy", "attn_prompt", "attn_recent")], -1).to("cpu", torch.float16)}
     df, out = pd.DataFrame(rows), {}
     df["P"], df["offset"] = [len(t.prompt_ids) for t in traces.itertuples()], np.cumsum([0] + [len(s) for s in full[:-1]])
     df["s_offset"] = np.cumsum([0] + [len(t.ids) for t in traces.itertuples()][:-1])
+    if E.states and E.state_sep:
+        df["s_pos"] = [x["pos"].tolist() for x in ss]
+        df["s_offset"] = np.cumsum([0] + [len(x["pos"]) for x in ss][:-1])
     if E.heads:
         out["heads"] = {n: torch.cat([h[n] for h in hs]) for n in ("acc", "mean", "dist")}
     if E.states:

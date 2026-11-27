@@ -7,7 +7,7 @@ AUROC per class, positive-vs-rest AUROC), plus 10-NN accuracy. Baseline: the sam
   python scripts/tmp_spr/chunk_contrastive.py            (GPU; ~minutes)
   python scripts/tmp_spr/chunk_contrastive.py --smoke    (tiny model, random chunks: checks the loop)
 --input states: instead of the chunk's tokens, the frozen last-layer state before the chunk (after r_{a-1}) and after its last
-token (r_{a+w-1}), from an entropy run with states=true (--states_run); encoder = MLP on [before, end, end - before]. Chunks that
+token (r_{a+w-1}), from an entropy run with states=true (--adv, --states; scripts/tmp_spr/chunkdata.py); encoder = MLP on [before, end, end - before]. Chunks that
 open the response (a = 0) are left out (the state before them is not stored). Baseline: the readout on raw [before, end].
 Shapes: B batch, L tokens per chunk, E embedding size of the LM, D model width, Z output size."""
 import argparse
@@ -34,7 +34,9 @@ p.add_argument("--per_class", type=int, default=64)       # batch = 3 * per_clas
 p.add_argument("--tau", type=float, default=0.1)
 p.add_argument("--max_tok", type=int, default=256)
 p.add_argument("--input", choices=["tokens", "states"], default="tokens")
-p.add_argument("--states_run", default="spr/chunkattr-adv-probe")
+p.add_argument("--adv", default="chunkattr-causal-advantage/paragraphs-all")
+p.add_argument("--states", default="chunkattr-adv-probe/all-mixed")
+p.add_argument("--tag", default="all-mixed")
 args = p.parse_args()
 dev = "cuda" if torch.cuda.is_available() else "cpu"
 ROOT = Path("/n/netscratch/ydu_lab/Lab/jfan425/shape-rl/outputs/spr")
@@ -69,6 +71,15 @@ def chunks():
         if args.input == "states":
             toks = (rng.normal(size=(n, 32)) + np.eye(3, 32)[y] * 2).astype(np.float32)  # class-shifted states
         return toks, y, rng.integers(0, 60, n).astype(str)
+    if args.input == "states":  # labels and states from the shared loader (any advantage run / states run)
+        import sys
+
+        sys.path.insert(0, "scripts/tmp_spr")
+        from chunkdata import load
+
+        C, hb, he, _ = load(args.adv, args.states)
+        m = C.y_cur.values >= 0
+        return np.c_[hb, he][m], C.y_cur.values[m], C.prompt_id.values[m]
     from omegaconf import OmegaConf
     from transformers import AutoTokenizer
 
@@ -81,20 +92,6 @@ def chunks():
     tr = {t.trace_id: cut_before_box(tok, t.ids) for t in load_traces(OmegaConf.merge(cfg, {"shard": 0, "num_shards": 1}), cfg.attr).itertuples()}
     if args.input == "tokens":
         return [tr[t][a:a + w] for t, a, w in zip(C.trace_id, C.a, C.w)], C.y.values, C.prompt_id.values
-    import glob
-
-    from safetensors.numpy import load_file
-
-    C = C[C.a >= 1].reset_index(drop=True)
-    H, want = {}, set(C.trace_id)
-    sd = ROOT.parent / args.states_run
-    for fp in sorted(glob.glob(f"{sd}/entropy/s*_c*.parquet")):
-        d = pd.read_parquet(fp, columns=["trace_id", "T", "s_offset"])
-        h = load_file(sd / "states" / f"{Path(fp).stem}.safetensors")["h"]
-        H |= {r.trace_id: h[r.s_offset:r.s_offset + r.T] for r in d[d.trace_id.isin(want)].itertuples()}
-    C = C[C.trace_id.isin(H.keys())].reset_index(drop=True)
-    X = np.stack([np.r_[H[t][a - 1], H[t][a + w - 1]] for t, a, w in zip(C.trace_id, C.a, C.w)]).astype(np.float32)
-    return X, C.y.values, C.prompt_id.values
 
 
 class StateEncoder(torch.nn.Module):
@@ -190,4 +187,4 @@ for ep in range(args.epochs):
     print(f"epoch {ep + 1}: loss {tot / args.steps:.4f} | test balanced acc {m['balanced_accuracy']:.3f} macro AUROC {m['macro_auroc']:.3f} "
           f"(neg {m['auroc_negative']:.3f} neu {m['auroc_neutral']:.3f} pos {m['auroc_positive']:.3f}) | 10-NN bal acc {m['knn10_balanced_accuracy']:.3f}", flush=True)
 if not args.smoke:
-    (ROOT / "spr-compile" / f"chunk_contrastive_{args.input}.json").write_text(json.dumps(R, indent=1))
+    (ROOT / "spr-compile" / f"chunk_contrastive_{args.input}_{args.tag}.json").write_text(json.dumps(R, indent=1))

@@ -13,6 +13,7 @@ entropy:
   attention: false       # true: eager attention, per-token received attention per full-attention layer (needs smaller batch_tokens)
   heads: false           # true: per-head received attention of every token incl. the prompt (hidden.head_scores), eager attention
   states: false          # true: last-layer state + query attention stats after every response token, eager attention
+  state_sep: null        # paragraphs | lines | a separator: keep the states only at the last token of each unit (attr.text_units)
   batch_tokens: 32768    # padded tokens per forward pass
   chunk_traces: 64       # traces per resumable output chunk
 
