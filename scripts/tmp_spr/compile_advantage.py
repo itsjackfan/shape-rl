@@ -18,7 +18,8 @@ from shape_rl.belief import load_traces
 ROOT = Path("/n/netscratch/ydu_lab/Lab/jfan425/shape-rl/outputs/spr")
 RUNS = {"paragraphs": ROOT / "chunkattr-causal-advantage" / "paragraphs", "lines": ROOT / "chunkattr-causal-advantage" / "lines",
         "attention chunks": ROOT / "chunkattr-adv-attention-chunk",
-        "paragraphs, all traces": ROOT / "chunkattr-causal-advantage" / "paragraphs-all"}
+        "paragraphs, all traces": ROOT / "chunkattr-causal-advantage" / "paragraphs-all",
+        "paragraphs, 2500 prompts": ROOT / "chunkattr-causal-advantage" / "paragraphs-2500"}
 R = {}
 for v, d in RUNS.items():
     cfg = OmegaConf.load(d / "config.yaml")
