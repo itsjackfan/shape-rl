@@ -25,6 +25,21 @@ def math(split="train"):
     return ds.filter(lambda x: bool(x["answer"]))
 
 
+def rollout_prompts(data: str, output_root: str, lo: float = 0.0, hi: float = 1.0):
+    """GSM8K + MATH train prompts whose pass rate in a stage-A rollout dataset (<output_root>/<data>/rollout) lies strictly
+    between lo and hi (default: prompts the model sometimes solves), matched by rollout.prompt_id."""
+    import glob
+
+    import pandas as pd
+
+    from shape_rl.rollout import prompt_id
+
+    p = pd.concat([pd.read_parquet(f, columns=["prompt_id", "pass_rate"]) for f in glob.glob(f"{output_root}/{data}/rollout/s*.prompts.parquet")])
+    keep = set(p[(p.pass_rate > lo) & (p.pass_rate < hi)].prompt_id)
+    ds = datasets.concatenate_datasets([gsm8k("train"), math("train")])
+    return ds.filter(lambda x: prompt_id(x["prompt"]) in keep)
+
+
 def load_train(train_cfg) -> datasets.Dataset:
     return datasets.concatenate_datasets([instantiate(c) for c in train_cfg.values()])
 

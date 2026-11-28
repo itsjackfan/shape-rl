@@ -36,7 +36,8 @@ def run(cfg):
     budget = OmegaConf.to_container(cfg.budget, resolve=True)
     trainer = ShapeTrainer(model=cfg.model.path, reward_funcs=[instantiate(r) for r in cfg.objective.rewards.values()], args=args,
                            train_dataset=train_dataset(cfg), estimator=instantiate(cfg.objective.estimator),
-                           dynamic_sampling=cfg.objective.dynamic_sampling, budget=budget)
+                           dynamic_sampling=cfg.objective.dynamic_sampling, budget=budget,
+                           mask_after_first_box=cfg.objective.get("mask_after_first_box", False))
     logger = WandbLogger(cfg, out) if state.is_main_process else None
     if logger:
         trainer.add_callback(logger)

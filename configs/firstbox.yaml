@@ -1,0 +1,12 @@
+# First-answer evaluation (shape_rl.firstbox) of model.path or <run_dir>/<ckpt>.
+defaults:
+  - base
+  - model: qwen3.5-4b
+  - _self_
+
+ckpt: null  # e.g. checkpoint-16; null = the base model
+firstbox:
+  draws: 4
+  temperature: 1.0
+  gsm8k_n: 500
+  gpu_memory_utilization: 0.85

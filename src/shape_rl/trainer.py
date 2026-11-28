@@ -61,9 +61,9 @@ class ShapeTrainer(GRPOTrainer):
     _capture (estimator.observe results of each sub-batch, or None), _rewards_NF and _gen_lengths_n (from _calculate_rewards).
     Totals that a checkpoint keeps: flops_total, flops_saved_mark."""
 
-    def __init__(self, *args, estimator=None, dynamic_sampling=None, budget=None, **kwargs):
+    def __init__(self, *args, estimator=None, dynamic_sampling=None, budget=None, mask_after_first_box=False, **kwargs):
         super().__init__(*args, **kwargs)
-        self.estimator, self.dynamic_sampling = estimator, dynamic_sampling
+        self.estimator, self.dynamic_sampling, self.mask_after_first_box = estimator, dynamic_sampling, mask_after_first_box
         assert not (estimator is not None and dynamic_sampling), "dynamic sampling is a DAPO (group-relative) option"
         if estimator is not None:
             estimator.gather = self.accelerator.gather
@@ -140,6 +140,8 @@ class ShapeTrainer(GRPOTrainer):
     def _generate_and_score_completions(self, inputs):
         mode = "train" if self.model.training else "eval"
         out, rewards_N, correct_N = self._score_round(inputs)
+        if self.mask_after_first_box:
+            self._mask_after_first_box(out)
         self._log_scores(mode, inputs, correct_N)  # the sampled prompts, before any filter
         if self.dynamic_sampling and mode == "train":
             out, correct_N = self._dynamic_sample(inputs, out, rewards_N, correct_N)
@@ -153,6 +155,19 @@ class ShapeTrainer(GRPOTrainer):
             if self.estimator is not None:
                 self.estimator.flops = 0.0
         return out
+
+    def _mask_after_first_box(self, out):
+        """No loss on the tokens after the first complete boxed answer (rewards.first_box_end_token), as the first-box
+        reward grades only up to there."""
+        from shape_rl.belief import vocab_texts
+        from shape_rl.rewards import first_box_end_token
+
+        tok = getattr(self.processing_class, "tokenizer", self.processing_class)  # Qwen3.5: a multimodal processor
+        texts, m = vocab_texts(tok), out["completion_mask"]
+        for b, ids in enumerate(out["completion_ids"].tolist()):
+            e = first_box_end_token([texts[t] for t in ids[:int(m[b].sum())]])
+            if e is not None:
+                m[b, e:] = 0
 
     def _log_scores(self, mode, inputs, correct_N):
         suites = gather_object([x["suite"] for x in inputs])

@@ -1,0 +1,9 @@
+# GRPO on the first answer with paragraph-weighted credit (advantage.ChunkWeight): the frozen contrastive chunk encoder
+# classifies each paragraph at its end; its tokens get A * k (positive), A / k (negative), A (neutral); sign-aware by default.
+defaults: [grpo_fb, _self_]
+estimator:
+  _target_: shape_rl.advantage.ChunkWeight
+  encoder: ${output_root}/spr/chunk-encoder/encoder_n64.pt   # scripts/tmp_spr/chunk_contrastive.py --input states --export ...
+  model_path: ${model.path}
+  k: 2.0
+  sign_aware: true

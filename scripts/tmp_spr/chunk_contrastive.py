@@ -39,6 +39,7 @@ p.add_argument("--input", choices=["tokens", "states"], default="tokens")
 p.add_argument("--adv", default="chunkattr-causal-advantage/paragraphs-all")
 p.add_argument("--states", default="chunkattr-adv-probe/all-mixed")
 p.add_argument("--tag", default="all-mixed")
+p.add_argument("--export", default="")  # states mode: save the validation-selected encoder + readout here (advantage.ChunkEncoder)
 args = p.parse_args()
 dev = "cuda" if torch.cuda.is_available() else "cpu"
 ROOT = Path("/n/netscratch/ydu_lab/Lab/jfan425/shape-rl/outputs/spr")
@@ -166,7 +167,8 @@ fi, vi = next(GroupShuffleSplit(1, test_size=0.15, random_state=1).split(tr_i, y
 fit_i, val_i = tr_i[fi], tr_i[vi]  # the encoder trains on fit_i; the best epoch is chosen on val_i; te_i is reported
 print(f"chunks {len(y)} (train {len(tr_i)}, test {len(te_i)}); test classes {np.bincount(y[te_i], minlength=3).tolist()}", flush=True)
 if args.input == "states":
-    toks = (toks - toks[tr_i].mean(0)) / (toks[tr_i].std(0) + 1e-6)
+    X_mu, X_sd = toks[tr_i].mean(0), toks[tr_i].std(0) + 1e-6
+    toks = (toks - X_mu) / X_sd
     f = StateEncoder(toks.shape[1]).to(dev)
     R = {"baseline_raw_states": readout(toks[tr_i], y[tr_i], toks[te_i], y[te_i]), "epochs": []}
     print("baseline (raw states before + end):", json.dumps(R["baseline_raw_states"]), flush=True)
@@ -190,11 +192,22 @@ for ep in range(args.epochs):
     m = readout(zf, y[fit_i], encode(f, te_i, toks), y[te_i])
     mv = readout(zf, y[fit_i], encode(f, val_i, toks), y[val_i])
     R["epochs"].append({"epoch": ep + 1, "train_loss": tot / args.steps, **m, "val": mv})
+    if mv["macro_auroc"] >= max(e["val"]["macro_auroc"] for e in R["epochs"]):
+        best_state = {k: v.detach().cpu().clone() for k, v in f.state_dict().items()}
     print(f"epoch {ep + 1}: loss {tot / args.steps:.4f} | test balanced acc {m['balanced_accuracy']:.3f} macro AUROC {m['macro_auroc']:.3f} "
           f"(neg {m['auroc_negative']:.3f} neu {m['auroc_neutral']:.3f} pos {m['auroc_positive']:.3f}) | 10-NN bal acc {m['knn10_balanced_accuracy']:.3f}", flush=True)
 best = max(R["epochs"], key=lambda e: e["val"]["macro_auroc"])
 R["selected"] = {"epoch": best["epoch"], "test": {k: v for k, v in best.items() if k not in ("val", "epoch", "train_loss")}, "val": best["val"]}
 print(f"selected epoch {best['epoch']} by validation: test macro AUROC {best['macro_auroc']:.3f} (neg {best['auroc_negative']:.3f} "
       f"neu {best['auroc_neutral']:.3f} pos {best['auroc_positive']:.3f}) balanced acc {best['balanced_accuracy']:.3f}", flush=True)
+if args.export and args.input == "states":
+    f.load_state_dict(best_state)
+    zf = encode(f, fit_i, toks)
+    sc = StandardScaler().fit(zf)
+    lr_ = LogisticRegression(max_iter=3000, class_weight="balanced").fit(sc.transform(zf), y[fit_i])
+    torch.save({"mu": torch.tensor(X_mu), "sd": torch.tensor(X_sd), "net": {k[4:]: v for k, v in best_state.items()},
+                "sc_mean": torch.tensor(sc.mean_), "sc_scale": torch.tensor(sc.scale_), "coef": torch.tensor(lr_.coef_),
+                "intercept": torch.tensor(lr_.intercept_), "epoch": best["epoch"], "test": R["selected"]["test"]}, args.export)
+    print(f"exported the epoch-{best['epoch']} encoder to {args.export}", flush=True)
 if not args.smoke:
     (ROOT / "spr-compile" / f"chunk_contrastive_{args.input}_{args.tag}_lr{args.lr}.json").write_text(json.dumps(R, indent=1))

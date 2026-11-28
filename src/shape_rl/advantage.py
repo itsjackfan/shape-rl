@@ -308,3 +308,87 @@ class HiddenCluster(AdvantageEstimator):
         self.metrics = {"clusters_per_group": n_clusters / max(len(r_N) // G, 1),
                         "shared_cluster_frac": n_shared / max(n_clusters, 1)}
         return A
+
+
+class ChunkEncoder(nn.Module):
+    """The exported contrastive chunk encoder (scripts/tmp_spr/chunk_contrastive.py --export): states before and at the end
+    of a paragraph -> standardize (mu, sd) -> net([h0, h1, h1 - h0]) -> unit z -> standardize -> linear readout -> class
+    logits (0 negative / 1 neutral / 2 positive causal advantage)."""
+
+    def __init__(self, path: str):
+        super().__init__()
+        s = torch.load(path, map_location="cpu")
+        for k in ("mu", "sd", "sc_mean", "sc_scale"):
+            self.register_buffer(k, s[k].float())
+        D = len(s["mu"]) // 2
+        self.net = mlp(3 * D, s["net"]["0.weight"].shape[0], s["net"]["3.weight"].shape[0])
+        self.net.load_state_dict(s["net"])
+        self.readout = nn.Linear(*s["coef"].T.shape)
+        self.readout.weight.data, self.readout.bias.data = s["coef"].float(), s["intercept"].float()
+
+    def forward(self, h0_ND, h1_ND):
+        x = (torch.cat([h0_ND, h1_ND], -1).float() - self.mu) / self.sd
+        a, b = x.chunk(2, -1)
+        z = F.normalize(self.net(torch.cat([a, b, b - a], -1)), dim=-1)
+        return self.readout((z - self.sc_mean) / self.sc_scale)
+
+
+class ChunkWeight(AdvantageEstimator):
+    """GRPO with paragraph-weighted credit. Each completion is cut into paragraphs (spans ending with the token that
+    completes "\\n\\n"); at the end of paragraph j the frozen chunk encoder reads the policy's states before it (h after its
+    previous token) and at its end and predicts its class. The paragraph's tokens get advantage A * w, A = TRL's
+    group-relative advantage of the row: w = k for a positive paragraph and 1/k for a negative one (sign_aware: k when that
+    agrees with the sign of A, i.e. positive with A > 0 or negative with A < 0, else 1/k), w = 1 for neutral paragraphs and
+    for the first paragraph (no state before it). Shapes as above; L = real completion length of a row."""
+
+    needs_states = True
+
+    def __init__(self, encoder: str, model_path: str, k: float = 2.0, sign_aware: bool = True, sep: str = "\n\n",
+                 scale: str = "group"):
+        super().__init__()
+        from transformers import AutoTokenizer
+
+        from shape_rl.belief import vocab_texts
+
+        self.enc = ChunkEncoder(encoder).eval()
+        self.texts = vocab_texts(AutoTokenizer.from_pretrained(model_path))
+        self.k, self.sign_aware, self.sep, self.scale = k, sign_aware, sep, scale
+
+    def paragraphs(self, ids):
+        """[(start, n_tokens)] of one completion (as attr.text_units)."""
+        import re
+
+        import numpy as np
+
+        pieces = [self.texts[t] for t in ids]
+        ends_C = np.cumsum([len(p) for p in pieces])
+        cuts = sorted({0, len(ids)} | {int(np.searchsorted(ends_C, m.end())) + 1 for m in re.finditer(re.escape(self.sep), "".join(pieces))})
+        return [(a, b - a) for a, b in zip(cuts, cuts[1:]) if b > a]
+
+    @torch.no_grad()
+    def observe(self, h_bTD, mask_bT, ids_bT):
+        """-> {"cls": [b, T]} the predicted class of each token's paragraph (-1 = not weighted)."""
+        cls_bT = torch.full(mask_bT.shape, -1, dtype=torch.long, device=h_bTD.device)
+        self.enc.to(h_bTD.device)
+        spans, h0, h1 = [], [], []
+        for b in range(len(h_bTD)):
+            L = int(mask_bT[b].sum())
+            for a, w in self.paragraphs(ids_bT[b, :L].tolist()):
+                if a >= 1:  # h_bTD[:, t] = state after token t - 1
+                    spans.append((b, a, w)); h0.append(h_bTD[b, a]); h1.append(h_bTD[b, min(a + w, L - 1)])
+        if spans:
+            c = self.enc(torch.stack(h0), torch.stack(h1)).argmax(-1)
+            for (b, a, w), ci in zip(spans, c.tolist()):
+                cls_bT[b, a:a + w] = ci
+        return {"cls": cls_bT}
+
+    def forward(self, rewards_N, G, local, obs):
+        A_n = torch.nan_to_num(group_relative(rewards_N, G, self.scale), nan=0.0)[local]
+        cls = obs["cls"].to(A_n.device)
+        pos, neg, s = cls == 2, cls == 0, torch.sign(A_n)[:, None]
+        up, down = (pos, neg) if not self.sign_aware else ((pos & (s > 0)) | (neg & (s < 0)), (pos & (s < 0)) | (neg & (s > 0)))
+        w = torch.ones_like(cls, dtype=torch.float32)
+        w[up], w[down] = self.k, 1.0 / self.k
+        valid = cls >= 0
+        self.metrics = {"frac_pos_tokens": pos.float().sum() / valid.sum().clamp(min=1), "frac_neg_tokens": neg.float().sum() / valid.sum().clamp(min=1)}
+        return A_n[:, None] * w
