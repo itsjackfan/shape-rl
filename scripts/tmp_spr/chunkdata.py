@@ -3,7 +3,7 @@ advantage run (attr=prefix, paragraphs): A_i = P(correct | through chunk i) - P(
 class 0 negative (A <= -0.25) / 1 neutral (|A| <= 0.05) / 2 positive (A >= 0.25) / -1 left out or not scored.
 states run (entropy, states=true; full or state_sep="\\n\\n"): h at response position t = state after token t.
 load(adv, states) -> C (one row per chunk i >= 1 whose states exist: trace, prompt, i, a, w, T, position features, p_before,
-y_cur, y_next) and h_before [N, D] (end of chunk i - 1), h_end [N, D] (end of chunk i), h_next [N, D] (end of chunk i + 1, or
+y_cur, y_next, the raw deltas A_cur / A_next (generative probe) and Ab_cur / Ab_next (change of the gold log-prob b)) and h_before [N, D] (end of chunk i - 1), h_end [N, D] (end of chunk i), h_next [N, D] (end of chunk i + 1, or
 zeros when chunk i is last; has_next marks it)."""
 import glob
 from pathlib import Path
@@ -45,9 +45,11 @@ def load(adv="chunkattr-causal-advantage/paragraphs-all", states="chunkattr-adv-
             continue
         t, at_h, u = tr[tid], H[tid], U[tid]
         ends = np.cumsum([n for _, n in u]); T = int(ends[-1])
-        at = {T: g[g.starts.map(len) == 0].iloc[0].p_correct} | {int(s[0]): pc for s, pc in zip(g.starts, g.p_correct) if len(s)}
+        ref = g[g.starts.map(len) == 0].iloc[0]
+        at = {T: ref.p_correct} | {int(s[0]): pc for s, pc in zip(g.starts, g.p_correct) if len(s)}
+        atb = {T: ref.b} | {int(s[0]): b for s, b in zip(g.starts, g.b) if len(s)}
         bpos = {-1: 0, **{b: int(e) for b, e in enumerate(ends)}}
-        adv_ = lambda i: at[bpos[i]] - at[bpos[i - 1]] if 0 <= i < len(u) and bpos[i] in at and bpos[i - 1] in at else np.nan
+        adv_ = lambda i, m=at: m[bpos[i]] - m[bpos[i - 1]] if 0 <= i < len(u) and bpos[i] in m and bpos[i - 1] in m else np.nan
         for i, (a, w) in enumerate(u):
             e0, e1 = a - 1, a + w - 1
             e2 = int(ends[i + 1]) - 1 if i + 1 < len(u) else None
@@ -55,6 +57,7 @@ def load(adv="chunkattr-causal-advantage/paragraphs-all", states="chunkattr-adv-
                 continue
             rows.append(dict(trace_id=tid, prompt_id=t.prompt_id, reward=t.reward, i=i, n=len(u), a=a, w=w, T=T,
                              rel0=a / T, rel1=(a + w) / T, logw=np.log(w), logT=np.log(T), p_before=at.get(bpos[i - 1], np.nan),
-                             y_cur=cls(adv_(i)), y_next=cls(adv_(i + 1)), has_next=e2 is not None))
+                             y_cur=cls(adv_(i)), y_next=cls(adv_(i + 1)), A_cur=adv_(i), A_next=adv_(i + 1),
+                             Ab_cur=adv_(i, atb), Ab_next=adv_(i + 1, atb), has_next=e2 is not None))
             hb.append(at_h[e0]); he.append(at_h[e1]); hn.append(at_h[e2] if e2 is not None else np.zeros_like(at_h[e1]))
     return pd.DataFrame(rows), np.stack(hb), np.stack(he), np.stack(hn)
