@@ -12,6 +12,8 @@ def test_future_join_and_strict_cutoffs(tmp_path, monkeypatch):
     meta = pd.DataFrame(dict(prompt_id='p', g=range(6), cat=range(6), split='train',
                              y1=False, T1=[1024, 1024, 1024, 768, 1024, 1024]))
     cue, plain = tmp_path / 'cache_cue', tmp_path / 'cache_plain'
+    means = tmp_path / 'cache_plain_mean512_l32'
+    means.mkdir()
     for folder, tries in [(cue, meta), (plain, meta.iloc[::-1])]:
         folder.mkdir()
         tries.to_parquet(folder / 'meta_0.parquet', index=False)
@@ -19,9 +21,9 @@ def test_future_join_and_strict_cutoffs(tmp_path, monkeypatch):
         pairs = [(j, t) for j, row in enumerate(tries.itertuples()) for t in sorted({256, 768, row.T1})
                  if (folder, row.g, t) != (plain, 5, 768)]
         pd.DataFrame(pairs, columns=['try', 't']).to_parquet(folder / 'index_0.parquet')
-        vectors = np.zeros((len(pairs), 4, 2), np.float16)
-        vectors[:, 3] = [[tries.iloc[j].g, t] for j, t in pairs]
-        np.save(folder / 'states_0.npy', vectors)
+        if folder == plain:
+            vectors = np.array([[tries.iloc[j].g, t] for j, t in pairs], dtype=np.float16)
+            np.save(means / 'states_0.npy', vectors)
         (folder / 'done_0').touch()
     (tmp_path / 'readout').mkdir()
     meta.assign(t_written=[900, 900, 900, 900, 768, 900]).to_parquet(tmp_path / 'readout/written.parquet')
@@ -64,7 +66,7 @@ def test_window_mean_follows_try_and_position_across_shards(tmp_path):
 
     meta = pd.DataFrame(tries, columns=['prompt_id', 'g'])
     index = pd.DataFrame({'try': [0, 2], 't': 256})
-    valid, labels = data._future_shard(plain, '8', meta, index, 512, 'mean512')
+    valid, labels = data._future_shard(plain, '8', meta, index, 512)
     assert valid.all()
     np.testing.assert_array_equal(labels, saved[::-1])
     unchanged = (output / 'states_8.npy').stat()

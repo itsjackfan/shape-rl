@@ -91,22 +91,6 @@ class Readout(nn.Module):
         readout.load_coefficients(torch.as_tensor(coefficients))
         return readout
 
-    @staticmethod
-    def numpy_logits(q_Q, scores_C, count_C, u, unseen=None):
-        """Return category and unmatched logits. Supply only represented categories with positive counts.
-        The optional last two coefficients weight mismatch.
-        """
-        if len(q_Q) in (7, 8):
-            unseen = (q_Q[-2:], 1 - np.max(scores_C[count_C > 0]))
-            q_Q = q_Q[:-2]
-        logits_C = (q_Q[0] + q_Q[1] * u) * scores_C
-        logits_C = logits_C + (q_Q[2] + q_Q[3] * u) * np.log(count_C)
-        special = q_Q[4] + (q_Q[5] * u if len(q_Q) > 5 else 0.0)
-        if unseen is not None:
-            (a, b), feature = unseen
-            special = special + (a + b * u) * feature
-        return np.append(logits_C, special)
-
     def logits(self, score, cnt, u, unseen_cos=None):
         q = self._coefficients
         ab = None
@@ -264,18 +248,9 @@ def group_terms(states_ND, owner_N, selected_N, position, refs, category_J, mean
     centered_PD = centred_points(states_ND, mean_D, sd_D)[selected_N]
     owner_P = owner_N[selected_N]
     row_P = torch.arange(len(owner_P), device=states_ND.device)
-    if peers is None:
-        peer_PJ = torch.ones(len(owner_P), len(reference_JD), device=states_ND.device)
-        peer_PJ[row_P, owner_P] = 0.
-    else:
-        peer_PJ = peers
-    if peers is None:
-        centered_PJD = reference_JD[None] - others_JD[owner_P][:, None]
-    else:
-        size_P1 = peer_PJ.sum(1, keepdim=True)
-        centre_PD = (peer_PJ @ reference_JD) / size_P1
-        # A single reference equals its centre, so its centred cosine and its gradient are zero.
-        centered_PJD = (reference_JD[None] - centre_PD[:, None]).masked_fill((size_P1 == 1)[:, :, None], 0.)
+    peer_PJ = torch.ones(len(owner_P), len(reference_JD), device=states_ND.device)
+    peer_PJ[row_P, owner_P] = 0.
+    centered_PJD = reference_JD[None] - others_JD[owner_P][:, None]
     cosine_PJ = _bank_cosines(centered_PD, centered_PJD)
 
     categories = int(category_J.max()) + 1
@@ -327,12 +302,10 @@ def _state_total(states_ND, mean_D, sd_D):
 
 class Pass:
     """Compute losses for one problem at a time and release each position's graph before reading the next."""
-    def __init__(self, data, encoder, tries, refs_mode, xmu, xsd, amu, asd,
-                 marks=None, beta=0., k=5, boundary='full', future_keys='answer'):
+    def __init__(self, data, encoder, tries, xmu, xsd, amu, asd, marks=None, future_keys='answer'):
         self.data, self.encoder, self.tries = data, encoder, tries
-        self.refs_mode, self.stats = refs_mode, (xmu, xsd, amu, asd)
-        self.marks, self.beta, self.k = marks or {}, beta, k
-        self.boundary = boundary
+        self.stats = (xmu, xsd, amu, asd)
+        self.marks = marks or {}
         self.future_keys = future_keys
 
     def ids(self, i):
@@ -359,24 +332,22 @@ class Pass:
 
     def _targets(self, own, tgt, logits, future):
         """Visit positions from last to first. Each try and bank keeps its own later forecasts, nearest first.
-        With a later forecast, return (one_hot(answer) + beta * mean(later)) / (1 + beta) and weight 1 + beta.
-        Average up to k available forecasts. All target forecasts are detached.
-        Without a later forecast, return the hard target with weight 1 for boundary 'one' or 1 + beta for 'full'."""
+        With a later forecast, return (one_hot(answer) + 2 * mean(later)) / 3 and weight 3.
+        Average up to five available forecasts. All target forecasts are detached.
+        Without a later forecast, return the hard target with weight 1."""
         targets, weights = [], []
         with torch.no_grad():
             for row, j in enumerate(own):
                 oh = F.one_hot(tgt[row], logits.shape[1]).float()
-                fut = future.get(int(j), [])[:self.k]
-                targets.append((oh + self.beta * torch.stack(fut).mean(0)) /
-                               (1. + self.beta) if fut else oh)
-                weights.append(1. + self.beta if fut or self.boundary == 'full' else 1.)
+                fut = future.get(int(j), [])[:5]
+                targets.append((oh + 2. * torch.stack(fut).mean(0)) / 3. if fut else oh)
+                weights.append(3. if fut else 1.)
             for row, j in enumerate(own):
                 future.setdefault(int(j), []).insert(0, logits[row].exp())
         return torch.stack(targets), torch.tensor(weights, device=logits.device)
 
     def _loss(self, H, own, mask, t, refs, cats, ro, grad, future, result, banks=None):
-        td = grad and self.beta > 0
-        selected = torch.ones_like(mask) if td else mask
+        selected = torch.ones_like(mask) if grad else mask
         keys, peers = own, None
         if banks is not None:
             selected, keys, peers, extra = banks.views(own)
@@ -386,7 +357,7 @@ class Pass:
             result.add_mismatch(feature[loss_points], tgt[loss_points] == cnt.shape[1])
         logits = ro.logits(sc, cnt, u, unseen_cos=feature)
         loss = F.cross_entropy(logits, tgt, reduction='none')
-        if td:
+        if grad:
             logp = F.log_softmax(logits, -1)
             target, weight = self._targets(keys, tgt, logp.detach(), future)
             weighted = weight * _soft_cross_entropy(target, logp)
@@ -415,26 +386,20 @@ class Pass:
             banks = _PairedBanks(categories_J, bank_rng, dev, skip_singleton_pairs)
         pos = {int(row): i for i, row in enumerate(rows)}
         handles = self._read(rows, groups, result)
-        ends = Aon = Aoff = None
-        if self.refs_mode == 'adapted':
-            # Accumulate reference gradients across positions before differentiating the end cue once.
-            ends = self.encoder.cue([(handles[int(i)], None) for i in rows], adapter='cue', grad=grad)
-            Aon = ends.detach().requires_grad_(True) if grad else ends
-            if ro_off is not None:
-                Aoff = self.encoder.cue([(handles[int(i)], None) for i in rows], adapter='off')
-        else:
-            Aon = Aoff = torch.tensor(self.data.states_ND[problem.reference_rows_J].astype(np.float32), device=dev)
+        # Accumulate reference gradients across positions before differentiating the end cue once.
+        ends = self.encoder.cue([(handles[int(i)], None) for i in rows], adapter='cue', grad=grad)
+        Aon = ends.detach().requires_grad_(True) if grad else ends
+        Aoff = self.encoder.cue([(handles[int(i)], None) for i in rows], adapter='off') if ro_off is not None else None
         if grad:
             result.centre_totals = ro_on.centre_totals(Aon, *self.stats[2:])
 
         future = {}
         self._try_ids = [int(i) for i in rows]
-        reverse = grad and self.beta > 0
-        for t in sorted(groups, reverse=reverse):
+        for t in sorted(groups, reverse=grad):
             group = groups[t]
-            own = torch.tensor([pos[int(self.data.tri_N[r])] for r in group.rows_N], device=dev)
+            ids = self.data.tri_N[group.rows_N].tolist()
+            own = torch.tensor([pos[i] for i in ids], device=dev)
             mask = torch.tensor(group.loss_N, device=dev)
-            ids = [int(self.data.tri_N[r]) for r in group.rows_N]
             bank = ordinary.bank(group.rows_N[group.loss_N]) if ordinary is not None else None
             lon = self._position(handles, Aon, ids, own, mask, t, cats, ro_on,
                                  grad, norm, future, result, banks=banks, future_bank=bank)
@@ -449,7 +414,7 @@ class Pass:
                 loss_on = float(lon[k].detach())
                 loss_off = float(loff[k]) if loff is not None else np.nan
                 result.records.append((int(row), int(bins[k]), loss_on, loss_off))
-        if grad and ends is not None and Aon.grad is not None:
+        if grad and Aon.grad is not None:
             ends.backward(Aon.grad)
         return result
 

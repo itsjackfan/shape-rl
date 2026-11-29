@@ -7,6 +7,8 @@ All pools the qualifying bands. Early keeps only the qualifying band ending over
 Group rows average ranks inside each problem before weighting by spans.
 Paired intervals resample problems while keeping the readers fixed. The JSON and text tables also report
 variation across seeds and repeats at the requested update.
+
+N points, S spans.
 """
 import argparse
 import json
@@ -23,10 +25,9 @@ for variable in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
 
 import numpy as np
 
-from credit import evaluate
+from credit import metrics
 from credit.data import A_ROOT
 from credit_studies import yardstick
-from credit_studies.own_ending.outcome_aware_credit import length_allocation, own_and_peer_grades
 
 SCORES = A_ROOT / "adapter/eval_iter"
 TABLES = A_ROOT / "adapter/diag/task1_baseline"
@@ -45,6 +46,28 @@ SPREAD = ("sample SD", "mean same-seed gap", "mean different-seed gap",
 SETS = ("All", "Early")
 COLUMNS = [f"{subset} {level}" for subset in SETS for level in yardstick.LEVELS]
 VALUES_FILE = "score_old.values.npz"
+
+
+def own_and_peer_grades(points, meta):
+    """Return each point's response grade and the mean grade of the other answered responses to the same problem."""
+    grade_of = {(p, int(g)): float(y) for p, g, y in zip(meta.prompt_id, meta.g, meta.y1)}
+    with_answer = meta[meta.cat >= 0]
+    answered = with_answer.groupby('prompt_id').y1.agg(['sum', 'count'])
+    answered_keys = set(zip(with_answer.prompt_id, with_answer.g.astype(int)))
+    keys = list(zip(points.prompt_id.values, points.g.values.astype(int)))
+    own_N = np.array([grade_of[key] for key in keys])
+    answered_N = np.array([key in answered_keys for key in keys])
+    total_N, count_N = (answered[column].reindex(points.prompt_id.values).values for column in ('sum', 'count'))
+    return own_N, (total_N - own_N * answered_N) / np.maximum(count_N - answered_N, 1)
+
+
+def length_allocation(points, own_N, peers_N, a_S, b_S):
+    """Multiply the final grade minus the mean grade of other answered responses by span length / first-answer position.
+    Compute the change directly to preserve ties between equal allocations.
+    """
+    t_N = points.t.values
+    share_S = (t_N[b_S] - t_N[a_S]) / points['first'].values[a_S]
+    return share_S * (own_N[a_S] - peers_N[a_S])
 
 
 def select_tags(update, folder):
@@ -140,7 +163,7 @@ def gap_of(later, earlier):
 
 
 def comparison(reader, reference, panel, draws):
-    return evaluate._comparison(reader, reference, panel, draws,
+    return metrics.comparison(reader, reference, panel, draws,
                                 empty={"mean": None, "ci95": None, "shared_problems": 0})
 
 
@@ -163,14 +186,14 @@ def score_column(per, panel, draws, tags):
 
 
 def span_sets(points, finite):
-    groups = evaluate._span_groups(points, finite, "old")
+    groups = metrics.span_groups(points, finite, "old")
     (_, span_label, starts, ends, bins), = groups
     before = np.zeros(len(starts), dtype=bool)
     early = before.copy()
     for label, mask in bins:
         if label.startswith("before"):
             before |= mask
-        if label == evaluate.BINS[2]:
+        if label == metrics.BINS[2]:
             early = mask
     return span_label, {subset: (starts[mask], ends[mask])
                         for subset, mask in zip(SETS, (before, early))}
@@ -317,7 +340,7 @@ def build(update, arms=(), groups=None):
     first_half, last_half = np.split(grades, 2, axis=1)
     first_half, last_half = first_half.mean(1), last_half.mean(1)
     panel = np.unique(points.prompt_id.values)
-    draws = evaluate._bootstrap(panel)
+    draws = metrics.bootstrap(panel)
     report = {
         "update": update, "set": "old", "span construction": span_label,
         "yardstick": yardstick.__file__, "length rule code": sys.modules[length_allocation.__module__].__file__,

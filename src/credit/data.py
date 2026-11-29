@@ -1,4 +1,4 @@
-"""Group saved hidden states by try (one sampled response to a problem) and token position for training and scoring.
+"""Group response metadata by try (one sampled response to a problem) and token position for training and scoring.
 An ordinary state comes from the prompt and response prefix. A cue state also includes an appended answer prompt.
 Each completed shard has a done marker, a meta row per try and an index row per (try, t). Within a shard, index.try
 is the zero-based row number in meta. Row i of states belongs to row i of index. The other state axes are layer slot
@@ -22,9 +22,6 @@ A_ROOT = _OUT_ROOT / 'ssl-diag/anscat'
 CF = _OUT_ROOT / 'cf-data/full'
 _DAPO = _OUT_ROOT / 'ssl-diag/hard16c-dapo'
 CAP = 16384
-_CANDIDATE_SLOTS = 8
-_UNMATCHED = _CANDIDATE_SLOTS
-_NO_ANSWER = _CANDIDATE_SLOTS + 1
 
 
 class PositionGroup(NamedTuple):
@@ -50,8 +47,6 @@ class FutureStates(NamedTuple):
 class Problem:
     try_rows_J: np.ndarray
     groups: dict[int, PositionGroup]
-    reference_rows_J: np.ndarray
-    first_J: np.ndarray
     split: str  # Split of the first retained try.
     tokens: int  # Sum of retained prefix lengths T1 across kept tries.
     loss_points: int
@@ -61,18 +56,9 @@ class Problem:
 class TrainingData:
     meta: pd.DataFrame
     tri_N: np.ndarray
-    tt_N: np.ndarray
-    t1_row_J: np.ndarray
-    kept_J: np.ndarray
     first_J: np.ndarray
     pcode_J: np.ndarray
-    states_ND: np.ndarray
     problems: dict[int, Problem]
-    xmu_D: np.ndarray
-    xsd_D: np.ndarray
-    amu_D: np.ndarray
-    asd_D: np.ndarray
-    unm_grade: float
     future: FutureStates | None = None
 
 
@@ -90,10 +76,9 @@ class ReferenceTask(NamedTuple):
     position: int
 
 
-def _future_shard(plain, shard, meta, index, horizon, label):
-    """Match (prompt_id, g, t + horizon) in the ordinary cache. single reads that row's layer-32 state.
-    mean512 reads the separately cached window mean for that row. Use only rows marked valid in the returned mask.
-    """
+def _future_shard(plain, shard, meta, index, horizon):
+    """Match each prefix to its cached window mean at (prompt_id, g, t + horizon).
+    Use only rows marked valid in the returned mask."""
     if not (plain / f'done_{shard}').is_file():
         raise FileNotFoundError(f'incomplete ordinary cache shard {plain}/{shard}')
     keys = ['prompt_id', 'g']
@@ -103,18 +88,14 @@ def _future_shard(plain, shard, meta, index, horizon, label):
     wanted = pd.MultiIndex.from_arrays([try_J[index['try']], index.t + horizon])
     row_N = pd.MultiIndex.from_frame(ordinary[['try', 't']]).get_indexer(wanted)
     valid_N = row_N >= 0
-    filename = f'states_{shard}.npy'
-    if label == 'mean512':
-        saved_ND = np.load(plain.with_name('cache_plain_mean512_l32') / filename, mmap_mode='r')
-    else:
-        saved_ND = np.load(plain / filename, mmap_mode='r')[:, 3]
+    saved_ND = np.load(plain.with_name('cache_plain_mean512_l32') / f'states_{shard}.npy', mmap_mode='r')
     states_ND = np.empty((len(index), saved_ND.shape[-1]), dtype=saved_ND.dtype)
     states_ND[valid_N] = saved_ND[row_N[valid_N]]
     return valid_N, states_ND
 
 
-def _training_rows(cache: Path, horizon, label):
-    metas, indices, states = [], [], []
+def _training_rows(cache: Path, horizon):
+    metas, indices = [], []
     futures = []
     offset = 0
     files = sorted(cache.glob('meta_*.parquet'), key=lambda f: int(f.stem.split('_')[1]))
@@ -124,38 +105,16 @@ def _training_rows(cache: Path, horizon, label):
             continue
         meta = pd.read_parquet(file)
         index = pd.read_parquet(cache / f'index_{shard}.parquet')
-        saved_NLD = np.load(cache / f'states_{shard}.npy', mmap_mode='r')
-        # Cache slot 3 holds layer 32.
-        states.append(np.asarray(saved_NLD[np.arange(len(index)), 3]))
         if horizon:
-            futures.append(_future_shard(cache.with_name('cache_plain'), shard, meta, index, horizon, label))
+            futures.append(_future_shard(cache.with_name('cache_plain'), shard, meta, index, horizon))
         indices.append(index.assign(**{'try': index['try'] + offset}))
         metas.append(meta)
         offset += len(meta)
     future = FutureStates(*map(np.concatenate, zip(*futures))) if futures else None
-    return pd.concat(metas, ignore_index=True), pd.concat(indices, ignore_index=True), np.concatenate(states), future
+    return pd.concat(metas, ignore_index=True), pd.concat(indices, ignore_index=True), future
 
 
-def _targets(meta: pd.DataFrame):
-    target_J = np.zeros(len(meta), np.int64)
-    unmatched = []
-    for _, group in meta.groupby('prompt_id', sort=False):
-        rows_J, cat_J = group.index.values, group.cat.values
-        grade_J = group.y1.values.astype(float)
-        real = sorted(set(cat_J) - {-1})
-        for local, row in enumerate(rows_J):
-            category = cat_J[local]
-            if category == -1:
-                target_J[row] = _NO_ANSWER
-            elif ((cat_J == category) & (rows_J != row)).any():
-                target_J[row] = real.index(category)
-            else:
-                target_J[row] = _UNMATCHED
-                unmatched.append((meta.split.values[row], grade_J[local]))
-    return meta.assign(target=target_J), unmatched
-
-
-def _problems(cen_N, tri_N, tt_N, pcode_J, kept_J, first_J, t1_row_J, split_J, end_J):
+def _problems(cen_N, tri_N, tt_N, pcode_J, kept_J, first_J, split_J, end_J):
     points_N = cen_N[tt_N[cen_N] < first_J[tri_N[cen_N]]]
     is_point_N = np.zeros(len(tt_N), bool)
     is_point_N[points_N] = True
@@ -171,29 +130,22 @@ def _problems(cen_N, tri_N, tt_N, pcode_J, kept_J, first_J, t1_row_J, split_J, e
                 groups[int(position)] = PositionGroup(group_N, is_point_N[group_N])
         tries_J = np.flatnonzero((pcode_J == code) & kept_J)
         loss_points = sum(int(g.loss_N.sum()) for g in groups.values())
-        problems[int(code)] = Problem(tries_J, groups, t1_row_J[tries_J], first_J[tries_J],
-                                      split_J[tries_J[0]], int(end_J[tries_J].sum()), loss_points)
+        problems[int(code)] = Problem(tries_J, groups, split_J[tries_J[0]], int(end_J[tries_J].sum()), loss_points)
     return problems
 
 
-def pool(cache: Path, future_horizon=0, future_label='single') -> TrainingData:
+def pool(cache: Path, future_horizon=0) -> TrainingData:
     """Keep answered tries with a state at T1. A positive, nonfinal position needs two kept tries at that position.
     All such peers can centre a prefix. Only rows before the first written answer contribute a loss (T1 if unknown).
     Future labels also require a matching ordinary row strictly before both the first answer and T1 at t + horizon.
-
-    Compute xmu and xsd on all training rows eligible to centre a prefix, before applying the first-written-answer
-    loss mask. amu and asd describe all kept training reference states.
-    Each scale is the feature's population standard deviation plus 0.001. unm_grade averages training grades for
-    answers that occur only once among the problem's tries in meta.
     """
-    meta, index, states_ND, future = _training_rows(Path(cache), future_horizon, future_label)
-    meta, unmatched = _targets(meta)
+    meta, index, future = _training_rows(Path(cache), future_horizon)
     tri_N, tt_N = index['try'].values, index.t.values
     end_J = meta.T1.values
     is_end_N = tt_N == end_J[tri_N]
-    t1_row_J = np.full(len(meta), -1)
-    t1_row_J[tri_N[is_end_N]] = np.flatnonzero(is_end_N)
-    kept_J = (t1_row_J >= 0) & (meta.cat.values >= 0)
+    kept_J = np.zeros(len(meta), bool)
+    kept_J[tri_N[is_end_N]] = True
+    kept_J &= meta.cat.values >= 0
 
     written = pd.read_parquet(A_ROOT / 'readout/written.parquet').set_index(['prompt_id', 'g'])
     keys = pd.MultiIndex.from_arrays([meta.prompt_id.values, meta.g.values])
@@ -204,22 +156,38 @@ def pool(cache: Path, future_horizon=0, future_label='single') -> TrainingData:
     if future is not None:
         future.valid_N[:] &= tt_N + future_horizon < np.minimum(first_J, end_J)[tri_N]
     pcode_J = pd.factorize(meta.prompt_id.values)[0]
-    train_J = meta.split.values == 'train'
 
     candidates_N = np.flatnonzero(~is_end_N & kept_J[tri_N] & (tt_N > 0))
     key_N = pcode_J[tri_N[candidates_N]].astype(np.int64) * 100000 + tt_N[candidates_N]
     _, inverse_N, counts_N = np.unique(key_N, return_inverse=True, return_counts=True)
     cen_N = candidates_N[counts_N[inverse_N] > 1]
-    stats_N = cen_N[train_J[tri_N[cen_N]]]
-    xmu_D = states_ND[stats_N].astype(np.float32).mean(0)
-    xsd_D = states_ND[stats_N].astype(np.float32).std(0) + 1e-3
-    references_J = t1_row_J[kept_J & train_J]
-    amu_D = states_ND[references_J].astype(np.float32).mean(0)
-    asd_D = states_ND[references_J].astype(np.float32).std(0) + 1e-3
-    problems = _problems(cen_N, tri_N, tt_N, pcode_J, kept_J, first_J, t1_row_J, meta.split.values, end_J)
-    unm_grade = float(np.mean([grade for split, grade in unmatched if split == 'train']))
-    return TrainingData(meta, tri_N, tt_N, t1_row_J, kept_J, first_J, pcode_J, states_ND,
-                        problems, xmu_D, xsd_D, amu_D, asd_D, unm_grade, future)
+    problems = _problems(cen_N, tri_N, tt_N, pcode_J, kept_J, first_J, meta.split.values, end_J)
+    return TrainingData(meta, tri_N, first_J, pcode_J, problems, future)
+
+
+def sample_problems(problems, size, seed):
+    rng = np.random.default_rng(seed)
+    return sorted(rng.choice(problems, size=min(size, len(problems)), replace=False).tolist())
+
+
+def training_subset(problems, fit_count, fraction):
+    """Select nested training sets. Every set includes the problems used to measure training fit."""
+    train = sorted(p for p, problem in problems.items() if problem.split == 'train')
+    fit = sample_problems(train, fit_count, 4321)
+    if fraction >= 1:
+        return train, fit
+    rest = np.random.default_rng(2718).permutation(sorted(set(train) - set(fit))).tolist()
+    count = max(round(fraction * len(train)) - len(fit), 0)
+    return sorted(fit + rest[:count]), fit
+
+
+def training_prompt_ids(arguments):
+    """Recover the training and held-out prompt IDs from a reader checkpoint's selection settings."""
+    data = pool(Path(arguments['cache']))
+    selected, _ = training_subset(data.problems, arguments['fit_problems'], arguments['train_fraction'])
+    held_out = [p for p, problem in data.problems.items() if problem.split == 'val']
+    prompt_ids = pd.factorize(data.meta.prompt_id.values)[1]
+    return sorted(str(prompt_ids[p]) for p in selected), sorted(str(prompt_ids[p]) for p in held_out)
 
 
 def plant_marks(data: TrainingData, frac: float, acc: float, seed: int = 777) -> dict[int, int]:

@@ -17,8 +17,7 @@ import pandas as pd
 import torch
 
 from credit import check_reader_args
-from credit.data import pool
-from credit.train import _Order
+from credit.data import training_prompt_ids
 from shape_rl.data import check_reviewed_pairs, extra_exclusions, file_sha256
 
 
@@ -71,16 +70,6 @@ def reuse_selection(path, checkpoint, arguments, expected_digest=None):
     return previous, digest
 
 
-def selected_problems(arguments):
-    args = argparse.Namespace(**arguments)
-    data = pool(Path(args.cache))
-    order = _Order(data, args, args.world_size)
-    prompt_ids = pd.factorize(data.meta.prompt_id.values)[1]
-    selected = sorted(str(prompt_ids[code]) for code in order.train)
-    held_out = sorted(str(prompt_ids[code]) for code, problem in data.problems.items() if problem.split == "val")
-    return selected, held_out
-
-
 def checked_logs(checkpoint, arguments, count):
     logs = set(checkpoint.parent.glob("*.out")) | set(checkpoint.parent.glob("*.log"))
     logs.update((Path(arguments["cache"]).parent / "logs").glob(f"*-{arguments['tag']}-*.out"))
@@ -105,7 +94,7 @@ def main(out_json, checkpoint, extra_excluded=None, like=None, like_sha256=None)
         selected, held_out = previous["prompt_ids"], previous["held_out_prompt_ids"]
         groups, reviewed = previous["groups"], previous["reviewed_pairs"]
     else:
-        selected, held_out = selected_problems(arguments)
+        selected, held_out = training_prompt_ids(arguments)
         table = pd.read_parquet(Path(arguments["cache"]).parent / "cache/pool.parquet",
                                 columns=["prompt_id", "group"])
         selected_groups = table.set_index("prompt_id").loc[selected, "group"]

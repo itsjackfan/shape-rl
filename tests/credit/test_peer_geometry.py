@@ -8,7 +8,7 @@ import pytest
 import torch
 
 from credit.estimator import Readout, std_refs
-from credit.evaluate import _values
+from credit.evaluate import SavedReader
 from credit.reader import peer_values
 
 
@@ -37,7 +37,7 @@ def _readers(points_PD, refs_JD, spread, categories, named_weight=1., point_spre
     states = dict(keys=keys, ts=points.t, akeys_p=points.prompt_id, akeys_g=points.g,
                   on=points_PD, off=points_PD, aon=refs_JD, aoff=refs_JD)
     def saved():
-        return _values(points.iloc[rows], meta, states, fixed, dict(readout=q_Q), "old")["on"][restore]
+        return SavedReader(states).values(points.iloc[rows], meta, fixed, dict(readout=q_Q), "old")["on"][restore]
 
     grids = [{256: row} for row in points_PD]
     def online():

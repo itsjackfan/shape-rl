@@ -2,9 +2,8 @@
 
 Usage: python -m credit.train train CACHE OUT --readout0 READOUT [options]
 CACHE holds saved cue states. READOUT supplies the initial coefficients and separate standardization statistics for
-prefixes and end states. Peers are other tries for the same problem. With --refs adapted, the current adapter
-reads their end states. With --refs frozen, training uses the saved end states.
---spr-beta sets the weight of later forecasts in the target.
+prefixes and end states. Peers are other tries for the same problem. The current adapter reads their end states.
+The target combines the observed answer with up to five later forecasts, weighted by two.
 
 OUT/<tag>/checkpoint.pt holds the latest saved update. --extend resumes from this file with a changed update limit
 or learning-rate decay. best.pt keeps the earliest checkpoint with the lowest mean checking loss on observed answer
@@ -24,7 +23,7 @@ import torch
 import torch.distributed as dist
 
 from . import check_reader_args, kernels
-from .data import pool, plant_marks, load_tries
+from .data import load_tries, plant_marks, pool, sample_problems, training_subset
 from .estimator import BINS, Pass, Readout
 
 
@@ -39,8 +38,8 @@ class TrainingStep:
         self._optimizer = torch.optim.AdamW(groups, weight_decay=0.)
         self._rates = [group['lr'] for group in groups]
         self._decay = (args.decay_from, args.decay_factor)
-        self.bank_seed = args.seed if getattr(args, 'paired_banks', False) else None
-        self.skip_singleton_pairs = getattr(args, 'skip_singleton_pairs', False)
+        self.bank_seed = args.seed if args.paired_banks else None
+        self.skip_singleton_pairs = args.skip_singleton_pairs
 
     def set_rates(self, update, total):
         """Count updates from zero. Keep each base rate through decay_from, then apply cosine decay toward
@@ -96,37 +95,14 @@ class TrainingStep:
 class _Order:
     def __init__(self, data, args, world):
         self.args, self.world = args, world
-        self.train = sorted(p for p, v in data.problems.items() if v.split == 'train')
-        val = sorted(p for p, v in data.problems.items() if v.split != 'train')
-        checking = self._sample(val, args.eval_problems, 1234)
-        fit = self._sample(self.train, args.fit_problems, 4321)
-        self._samples = {'checking': checking, 'training (fit check)': fit}
-        self.norm = float(np.mean([data.problems[p].loss_points for p in self.train]))
-        self.train = self._subset(self.train, fit, args.train_fraction)
+        self.train, self.fit = training_subset(data.problems, args.fit_problems, args.train_fraction)
+        val = sorted(p for p, problem in data.problems.items() if problem.split != 'train')
+        self.checking = sample_problems(val, args.eval_problems, 1234)
+        self.norm = float(np.mean([p.loss_points for p in data.problems.values() if p.split == 'train']))
         self.sizes = {p: data.problems[p].tokens for p in self.train}
         self.per_pass = math.ceil(len(self.train) / world)
         self.max_updates = args.passes * self.per_pass if args.max_updates <= 0 else args.max_updates
         self._pass_index, self._batches = None, []
-
-    @staticmethod
-    def _subset(train, fit, fraction):
-        """Return nested training subsets that all include the sample used to measure training fit."""
-        if fraction >= 1:
-            return train
-        rest = np.random.default_rng(2718).permutation(sorted(set(train) - set(fit))).tolist()
-        return sorted(fit + rest[:max(round(fraction * len(train)) - len(fit), 0)])
-
-    @staticmethod
-    def _sample(problems, size, seed):
-        rng = np.random.default_rng(seed)
-        selected = rng.choice(problems, size=min(size, len(problems)), replace=False)
-        return sorted(selected.tolist())
-
-    def samples(self):
-        return self._samples.items()
-
-    def required_problems(self):
-        return self.train + self._samples['checking']
 
     def _pass_batches(self, pass_index):
         rng = np.random.default_rng(self.args.seed * 1000 + pass_index)
@@ -188,9 +164,8 @@ class _Checkpoint:
                 changes[key] = (previous, current)
         if 'world_size' in saved and saved['world_size'] != self.args.world_size:
             changes['world_size'] = (saved['world_size'], self.args.world_size)
-        smoke = set(changes) == {'max_updates'} and self.args.tag.startswith('smoke')
         extended = self.args.extend and set(changes) <= {'max_updates', 'decay_from', 'decay_factor'}
-        if changes and not (smoke or extended):
+        if changes and not extended:
             raise ValueError(f'resume with changed settings: {changes}')
 
     def save(self, name):
@@ -270,7 +245,7 @@ def _mismatch_report(totals):
 def _evaluate(ps, ro, ro0, order, checkpoint, encoder, marks, data, rank, world, say):
     state = checkpoint.state
     result = {'update': state['update'], 'adapter size': round(encoder.total_size(), 3)}
-    for name, problems in order.samples():
+    for name, problems in (('checking', order.checking), ('training (fit check)', order.fit)):
         need_off = not state.get('off_done', {}).get(name, False)
         records, sums = [], {}
         mismatch = ro.mismatch_totals()
@@ -300,7 +275,7 @@ def _evaluate(ps, ro, ro0, order, checkpoint, encoder, marks, data, rank, world,
             state.setdefault('off', {})[name] = {row[1]: row[4] for row in records}
         summary, arrays = _paired_summary(records, state['off'][name], marks, data)
         np.savez(checkpoint.out / f"points_{name.split()[0]}_{state['update']}.npz", **arrays)
-        if getattr(checkpoint.args, 'future_horizon', 0):
+        if checkpoint.args.future_horizon:
             count = int(sum(part.get('future_n', 0.) for part in gathered_sums))
             summary['future'] = {
                 'rows': count,
@@ -363,11 +338,11 @@ def run(args, encoder=None, data=None, tries=None, readout_state=None):
     out = Path(args.out) / args.tag
     out.mkdir(parents=True, exist_ok=True)
     if data is None:
-        data = pool(Path(args.cache), getattr(args, 'future_horizon', 0), args.future_label)
+        data = pool(Path(args.cache), args.future_horizon)
     r0 = torch.load(Path(args.readout0), weights_only=False) if readout_state is None else readout_state
     stats = [torch.tensor(r0[k], device=dev) for k in ('xmu', 'xsd', 'amu', 'asd')]
-    match = getattr(args, 'unseen_match', False)
-    peer_match = getattr(args, 'peer_match', False)
+    match = args.unseen_match
+    peer_match = args.peer_match
     width = len(stats[0]) if match else None
     ro = Readout(r0['params'], width=width, unseen_match=match, peer_match=peer_match).to(dev)
     ro0 = Readout(r0['params']).to(dev)
@@ -377,11 +352,10 @@ def run(args, encoder=None, data=None, tries=None, readout_state=None):
     order = _Order(data, args, world)
     marks = plant_marks(data, args.plant, args.plant_acc) if args.plant > 0 else {}
     if tries is None:
-        selected = order.required_problems()
+        selected = order.train + order.checking
         prompts = sorted(set(data.meta.prompt_id.values[np.isin(data.pcode_J, selected)]))
         tries = load_tries(prompts, set(data.meta.source.values))
-    ps = Pass(data, encoder, tries, args.refs, *stats, marks=marks, beta=args.spr_beta,
-              k=args.spr_k, boundary=args.spr_boundary, future_keys=args.future_keys)
+    ps = Pass(data, encoder, tries, *stats, marks=marks, future_keys=args.future_keys)
     checkpoint = _Checkpoint(out, args, encoder, ro, step, rank)
     checkpoint.resume(dev)
     state = checkpoint.state
@@ -434,64 +408,57 @@ def run(args, encoder=None, data=None, tries=None, readout_state=None):
     return state
 
 
-def parser():
+def parse_args(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument('mode', choices=['train'])
     ap.add_argument('cache')
     ap.add_argument('out')
     ap.add_argument('--readout0', default=None)
-    ap.add_argument('--refs', choices=['adapted', 'frozen'], default='adapted')
-    integers = dict(rank=16, passes=3, max_updates=0, eval_every=250, eval_problems=200,
-                    fit_problems=100, log_every=10, spr_k=5, decay_from=0)
+    integers = dict(rank=16, max_updates=0, eval_every=250, eval_problems=200,
+                    fit_problems=100, log_every=10, decay_from=0)
+    ap.set_defaults(passes=3, spr_k=5, refs='adapted')
     floats = dict(lr=1e-4, readout_lr=1e-3, plant=0., plant_acc=.75, decay_factor=1., train_fraction=1.)
     for name, default in integers.items():
         ap.add_argument('--' + name.replace('_', '-'), type=int, default=default)
     for name, default in floats.items():
         ap.add_argument('--' + name.replace('_', '-'), type=float, default=default)
     handle = ap.add_mutually_exclusive_group()
-    handle.add_argument('--unseen-match', action='store_true', default=argparse.SUPPRESS,
+    handle.add_argument('--unseen-match', action='store_true',
                         help='use the mismatch with the closest answer in the unseen logit')
-    handle.add_argument('--peer-match', action='store_true', default=argparse.SUPPRESS,
+    handle.add_argument('--peer-match', action='store_true',
                         help='use one minus the best peer-centred answer score in the unseen logit')
-    ap.add_argument('--paired-banks', action='store_true', default=argparse.SUPPRESS,
+    ap.add_argument('--paired-banks', action='store_true',
                     help='fit self-prediction on matched present and absent peer banks')
-    ap.add_argument('--skip-singleton-pairs', action='store_true', default=argparse.SUPPRESS,
+    ap.add_argument('--skip-singleton-pairs', action='store_true',
                     help='with --paired-banks, use the full natural bank once if each matched bank has one reference')
     ap.add_argument('--keep-evals', action='store_true')
-    ap.add_argument('--future-horizon', type=int, default=argparse.SUPPRESS,
+    ap.add_argument('--future-horizon', type=int, choices=[512], default=0,
                     help='replace eligible hard labels with peer weights from sibling cache_plain at this token offset')
-    ap.add_argument('--future-label', choices=['single', 'mean512'], default='single')
+    ap.add_argument('--future-label', choices=['mean512'], default='single')
     ap.add_argument('--future-keys', choices=['answer', 'ordinary', 'none'], default='answer',
                     help='none removes the eligible answer label and logs the frozen-key forecast')
     ap.add_argument('--extend', action='store_true')
-    ap.add_argument('--spr-boundary', choices=['full', 'one'], default='full')
-    ap.add_argument('--spr-beta', type=float, default=0.)
+    ap.add_argument('--spr-boundary', choices=['one'], default='one')
+    ap.add_argument('--spr-beta', type=float, choices=[2.], default=2.)
     ap.add_argument('--ckpt-every', type=int, default=10)
     ap.add_argument('--seed', type=int, default=0)
     ap.add_argument('--tag', default='smoke')
-    return ap
-
-
-def parse_args(argv=None):
-    ap = parser()
     args = ap.parse_args(argv)
-    if not hasattr(args, 'future_horizon') and (args.future_label != 'single' or args.future_keys != 'answer'):
+    if not args.future_horizon and (args.future_label != 'single' or args.future_keys != 'answer'):
         ap.error('nondefault --future-label and --future-keys choices require --future-horizon')
-    if args.future_label == 'mean512' and args.future_horizon != 512:
-        ap.error('--future-label mean512 requires --future-horizon 512 for the t+32 through t+512 window')
-    if hasattr(args, 'future_horizon'):
-        if args.future_horizon <= 0:
-            ap.error('--future-horizon must be positive')
-        if getattr(args, 'paired_banks', False):
+    if args.future_horizon:
+        if args.future_label != 'mean512':
+            ap.error('later-state targets require --future-horizon 512 --future-label mean512')
+        if args.paired_banks:
             ap.error('--future-horizon uses the cue reader with the natural peer bank')
-    if getattr(args, 'unseen_match', False) and args.refs == 'frozen':
-        ap.error('--unseen-match requires adapted references')
-    if getattr(args, 'skip_singleton_pairs', False) and not getattr(args, 'paired_banks', False):
+    if args.paired_banks and not args.peer_match:
+        ap.error('--paired-banks requires --peer-match')
+    if args.skip_singleton_pairs and not args.paired_banks:
         ap.error('--skip-singleton-pairs requires --paired-banks')
-    if getattr(args, 'paired_banks', False) and not args.spr_beta > 0:
-        ap.error('--paired-banks requires self-prediction (--spr-beta > 0)')
     return args
 
 
 if __name__ == '__main__':
-    run(parse_args())
+    args = parse_args()
+    check_reader_args(vars(args))
+    run(args)

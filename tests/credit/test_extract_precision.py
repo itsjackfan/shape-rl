@@ -7,7 +7,7 @@ import numpy as np
 import torch
 from torch import nn
 
-from credit import encoder, evaluate
+from credit import encoder, evaluate, extract
 from credit.data import PointTask, ReferenceTask
 
 
@@ -37,14 +37,14 @@ def test_forward_precision_in_saved_cues(tmp_path, monkeypatch):
         return reader(dev="cpu", model=ProjectionModel(), tokenizer=tokenizer, read_layer=1, **kwargs)
 
     monkeypatch.setattr(encoder, "Encoder", cpu_reader)
-    monkeypatch.setattr(evaluate.kernels, "FAST", False)
-    monkeypatch.setattr(evaluate, "find_spec", lambda name: None)
+    monkeypatch.setattr(extract.kernels, "FAST", False)
+    monkeypatch.setattr(extract, "find_spec", lambda name: None)
     monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
     monkeypatch.setattr(torch.cuda, "set_device", lambda dev: None)
     monkeypatch.setenv("WORLD_SIZE", "1")
     points = [PointTask("p-0", [1], [2], [1])]
     refs = [ReferenceTask(("p", 0), [1], [2], 1)]
-    monkeypatch.setattr(evaluate, "tasks", lambda which: (points, refs))
+    monkeypatch.setattr(extract, "tasks", lambda which: (points, refs))
 
     # Adding delta to 1 rounds back to 1 in bfloat16. Rounding delta itself also discards its low bit.
     delta = 2**-10 + 2**-19

@@ -1,4 +1,4 @@
-"""Test adapted-reference training with an optional frozen cache and a checkpoint restart."""
+"""Test adapted-reference training across a checkpoint restart."""
 from types import SimpleNamespace
 
 import pytest

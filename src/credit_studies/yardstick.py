@@ -26,7 +26,7 @@ from pathlib import Path
 import numpy as np
 from scipy.stats import spearmanr
 
-from credit import evaluate
+from credit import metrics
 from credit.data import score_points
 
 LEVELS = ('problem rank', 'within-try rank')
@@ -55,11 +55,9 @@ def summary(per, probs_P, draws_RP):
     """
     if not per:
         return {'rank': None, 'ci95': None, 'problems': 0, 'spans': 0}
-    rho_P = np.array([per.get(p, (0., 0))[0] for p in probs_P])
-    count_P = np.array([per.get(p, (0., 0))[1] for p in probs_P], float)
-    boot_R = (rho_P[draws_RP] * count_P[draws_RP]).sum(1) / np.maximum(count_P[draws_RP].sum(1), 1)
-    return {'rank': round(float((rho_P * count_P).sum() / max(count_P.sum(), 1)), 4), 'ci95': evaluate._q95(boot_R),
-            'problems': len(per), 'spans': int(count_P.sum())}
+    rank, boot_R = metrics.resampled_rank(per, probs_P, draws_RP)
+    return {'rank': round(rank, 4), 'ci95': metrics.q95(boot_R),
+            'problems': len(per), 'spans': sum(n for _, n in per.values())}
 
 
 def cell_report(reads, baselines, prob_S, try_S, probs_P, draws_RP):
@@ -71,8 +69,8 @@ def cell_report(reads, baselines, prob_S, try_S, probs_P, draws_RP):
         pairs = [(name, base) for base in baselines for name in reads
                  if name != base and not name.startswith('reference') and per[name] and per[base]]
         for name, base in pairs:
-            difference, delta_R, shared = evaluate.paired_shared(per[name], per[base], probs_P, draws_RP)
-            block[f'{name} minus {base}'] = {'mean': round(difference, 4), 'ci95': evaluate._q95(delta_R),
+            difference, delta_R, shared = metrics.paired_shared(per[name], per[base], probs_P, draws_RP)
+            block[f'{name} minus {base}'] = {'mean': round(difference, 4), 'ci95': metrics.q95(delta_R),
                                              'shared problems': shared}
         out[level] = block
     return out
@@ -102,10 +100,10 @@ def main():
     half = grades_NC.shape[1] // 2
     first_half_N, second_half_N = grades_NC[:, :half].mean(1), grades_NC[:, half:].mean(1)
     probs_P = np.unique(prob_N)
-    draws_RP = evaluate._bootstrap(probs_P)
+    draws_RP = metrics.bootstrap(probs_P)
     out = {'set': which, 'points': int(len(points)), 'continuations per point': int(grades_NC.shape[1]),
            'baselines': baselines}
-    for _, label, a_S, b_S, bins in evaluate._span_groups(points, finite_N, which):
+    for _, label, a_S, b_S, bins in metrics.span_groups(points, finite_N, which):
         before_S = np.any([mask_S for cell, mask_S in bins if cell.startswith('before')], 0)
         for cell, mask_S in bins + [('before the answer, all distances', before_S)]:
             sa_S, sb_S = a_S[mask_S], b_S[mask_S]

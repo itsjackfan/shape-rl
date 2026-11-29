@@ -71,10 +71,6 @@ def test_mismatch_in_training_window_and_checking_sample(small_reader, tmp_path,
 @pytest.fixture
 def shifted_reader(small_reader):
     data, encoder, tries, stats = small_reader
-    data.problems[0].reference_rows_J = [5, 6, 7]
-    # Row 2 supplies a peer state after its answer.
-    data.states_ND = np.array([[0, 1], [1, 1], [90, 90], [1, 2], [2, 2],
-                               [0, 3], [1, 3], [2, 3]], dtype=np.float32)
     base_cue = encoder.cue
     delta = torch.tensor([[3., 1.], [5., -5.], [6., 3.], [-2., 4.], [2., -4.],
                           [-2., 4.], [-1., 3.], [0., 2.]], requires_grad=True)

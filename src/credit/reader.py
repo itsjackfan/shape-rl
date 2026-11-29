@@ -11,8 +11,8 @@ import numpy as np
 import torch
 
 from shape_rl.rewards import answer_matches
-from .estimator import Readout, STEP
-from .evaluate import _peer_value, _value
+from .estimator import STEP
+from .forecast import Forecast
 
 
 def _normalized(answer):
@@ -69,26 +69,12 @@ def peer_values(points, references, answers, grades, query, stats, params_Q, unm
     cats_A = np.asarray(categories([answers[j] for j in peers]))
     grades_A = np.asarray([grades[j] for j in peers])
     refs_AD = np.stack([references[j] for j in peers])
-    peer_match = len(params_Q) in (7, 8)
-    if peer_match:
-        readout = Readout.from_peer_checkpoint(params_Q)
-    else:
-        refs_AD = (refs_AD - stats["amu"]) / stats["asd"]
-        centered_AD = refs_AD - refs_AD.mean(0)
+    forecast = Forecast(stats, params_Q, unmatched, handle)
     values = {}
     for t, point_D in points[query].items():
         same = [points[j][t] for j in peers if t in points[j]]
         if same:
-            if peer_match:
-                values[t] = _peer_value(point_D, np.stack(same), refs_AD, (stats["xsd"], stats["asd"]),
-                                        cats_A, grades_A, t, readout, unmatched)
-                continue
-            x_D = (point_D - stats["xmu"]) / stats["xsd"]
-            peer_AD = (np.stack(same) - stats["xmu"]) / stats["xsd"]
-            centered_D = x_D - peer_AD.mean(0)
-            absolute = (x_D, refs_AD)
-            values[t] = _value(centered_AD, centered_D, cats_A, grades_A, t,
-                               params_Q, unmatched, handle, absolute=absolute)
+            values[t] = forecast(point_D, np.stack(same), refs_AD, cats_A, grades_A, t)
     return values
 
 
@@ -98,28 +84,24 @@ class GridReader:
     """
     def __init__(self, checkpoint, readout, device, flop_model):
         from credit import check_reader_args, kernels
-        from credit.encoder import CUE, Encoder, MODEL
+        from credit.encoder import extraction_encoder
         from shape_rl.flops import _no_zero3
-        from transformers import AutoTokenizer
 
         saved = torch.load(checkpoint, map_location="cpu", weights_only=False, mmap=True)
         check_reader_args(saved.get("args", {}))
         pin = kernels.fingerprint()
         if not kernels.FAST or saved["kernels"] != pin:
             raise ValueError(f"reader checkpoint requires {saved['kernels']}, loaded {pin}")
-        tok = AutoTokenizer.from_pretrained(MODEL)
-        rank = saved["lora"][0][0].shape[0]
         with _no_zero3(), torch.random.fork_rng(devices=[device]):
-            self.encoder = Encoder(r=rank, alpha=rank, dev=device, tokenizer=tok)
-        self.encoder.load_state_dict(saved)
-        self.encoder.model.requires_grad_(False).eval()
+            self.encoder = extraction_encoder(saved, device)
+        self.encoder.freeze()
         self.params_Q = saved["readout"].numpy()
         self.handle = saved.get("handle")
         fixed = torch.load(readout, map_location="cpu", weights_only=False)
         self.stats = {k: np.asarray(fixed[k], np.float32) for k in ("xmu", "xsd", "amu", "asd")}
-        self.cue_len = len(tok.encode(CUE, add_special_tokens=False))
+        self.cue_len = self.encoder.cue_length
         self.adapter_params = sum(p.numel() for p in self.encoder.params())
-        self.head_params = self.encoder.model.get_output_embeddings().weight.numel()
+        self.head_params = self.encoder.head_params
         self.cost = flop_model
         self.flops = 0.
         if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
@@ -179,7 +161,7 @@ class GridReader:
     @torch.inference_mode()
     def _compare_offline(self, rows, values, read):
         """Read states again for the first span with unequal predictions. Return absolute errors at its endpoints."""
-        from .evaluate import cue_states
+        from .extract import cue_states
 
         spans = [(i, t - STEP, t) for i, points in enumerate(values) for t in points
                  if t - STEP in points and points[t] != points[t - STEP]]

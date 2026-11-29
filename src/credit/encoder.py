@@ -45,10 +45,6 @@ class _Adapter(nn.Module):
         for target, value in zip(self.cue, saved, strict=True):
             target.copy_(value)
 
-    @torch.no_grad()
-    def randomize(self, scale, generator):
-        self.cue[1].normal_(0, scale, generator=generator)
-
     def size(self):
         a, b = self.cue
         return torch.sqrt(torch.clamp(torch.trace((b.T @ b) @ (a @ a.T)), min=0))
@@ -70,7 +66,7 @@ class Encoder:
         if model is None:
             from shape_rl.hidden import load_model
             model = load_model(model_path, dtype=dtype).to(dev)
-        self.dev, self.model = dev, model
+        self.dev, self._model = dev, model
         self._cue = torch.tensor([tokenizer.encode(CUE, add_special_tokens=False)], device=dev)
         self._marks = {k: tokenizer.encode(f'(mark: {v})\n', add_special_tokens=False)
                        for k, v in ((1, 'A'), (0, 'B'))}
@@ -86,13 +82,31 @@ class Encoder:
                     self._adapters.append(adapter)
         decoder.layers[read_layer - 1].register_forward_hook(self._capture)
 
+    @property
+    def width(self):
+        return self._model.config.get_text_config().hidden_size
+
+    @property
+    def cue_length(self):
+        return self._cue.shape[1]
+
+    @property
+    def head_params(self):
+        return self._model.get_output_embeddings().weight.numel()
+
+    def freeze(self):
+        self._model.requires_grad_(False).eval()
+
+    def use_float32(self):
+        self._model.float()
+
     def _capture(self, module, inputs, output):
         self._hidden = output[0] if isinstance(output, tuple) else output
 
     def params(self):
         return [p for adapter in self._adapters for p in adapter.cue]
 
-    def mode(self, mode):
+    def _set_mode(self, mode):
         mode = {True: 'cue', False: 'off'}.get(mode, mode)
         for adapter in self._adapters:
             adapter.select(mode)
@@ -105,18 +119,11 @@ class Encoder:
 
     @torch.no_grad()
     def load_state_dict(self, state):
-        if isinstance(state, list):
-            state = {'lora': state}
         check_reader_args(state.get('args', {}))
         if state.get('stream') is not None:
             raise ValueError('unsupported checkpoint option --stream')
         for adapter, saved in zip(self._adapters, state['lora'], strict=True):
             adapter.restore(saved)
-
-    @torch.no_grad()
-    def randomize(self, scale, generator=None):
-        for adapter in self._adapters:
-            adapter.randomize(scale, generator)
 
     @torch.no_grad()
     def total_size(self):
@@ -125,37 +132,33 @@ class Encoder:
 
     @torch.no_grad()
     def extend(self, ids, cache):
-        self.mode('off')
+        self._set_mode('off')
         if cache is None:
-            cache = _cache.create(self.model.config)
-        return self.model(input_ids=torch.tensor([ids], device=self.dev), past_key_values=cache,
-                          use_cache=True, logits_to_keep=1).past_key_values
+            cache = _cache.create(self._model.config)
+        return self._model(input_ids=torch.tensor([ids], device=self.dev), past_key_values=cache,
+                           use_cache=True, logits_to_keep=1).past_key_values
 
-    def branch_batch(self, items, adapter=True):
+    def _cue_forward(self, ids_BL, cache, adapter, **kwargs):
+        self._set_mode(adapter)
+        try:
+            self._model(input_ids=ids_BL, past_key_values=cache, use_cache=True, logits_to_keep=1, **kwargs)
+            hidden, self._hidden = self._hidden, None
+            return hidden[:, -1].float()
+        finally:
+            self._set_mode('off')
+
+    def branch_batch(self, items, adapter='cue'):
         cache, lengths, maximum = _cache.batch(items, self.dev)
-        batch, count = len(items), self._cue.shape[1]
+        batch, count = len(items), self.cue_length
         mask = torch.ones(batch, maximum + count, dtype=torch.long, device=self.dev)
         for i, length in enumerate(lengths):
             mask[i, :maximum-length] = 0
         positions = torch.tensor(lengths, device=self.dev)[:, None] + torch.arange(count, device=self.dev)[None]
-        self.mode(adapter)
-        try:
-            self.model(input_ids=self._cue.expand(batch, -1), attention_mask=mask, position_ids=positions,
-                       past_key_values=cache, use_cache=True, logits_to_keep=1)
-            hidden, self._hidden = self._hidden, None
-            return hidden[:, -1].float()
-        finally:
-            self.mode('off')
+        return self._cue_forward(self._cue.expand(batch, -1), cache, adapter, attention_mask=mask, position_ids=positions)
 
-    def branch(self, cache, adapter=True):
+    def branch(self, cache, adapter='cue'):
         fresh = _cache.rebuild(cache, _cache.snapshot(cache), self.dev)
-        self.mode(adapter)
-        try:
-            self.model(input_ids=self._cue, past_key_values=fresh, use_cache=True, logits_to_keep=1)
-            hidden, self._hidden = self._hidden, None
-            return hidden[0, -1].float()
-        finally:
-            self.mode('off')
+        return self._cue_forward(self._cue, fresh, adapter)[0]
 
     def read(self, prompt, response, end, positions):
         """Cache the requested response positions and the endpoint."""

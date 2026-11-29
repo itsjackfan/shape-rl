@@ -26,16 +26,15 @@ src/shape_rl/
   train.py, evaluate.py  Hydra entrypoints (RL, lm-eval)
   rollout.py          counterfactual rollouts (vLLM): traces -> branch points -> MC labels of V(s_t), Q(s_t, a)
   hidden.py           last-layer states at selected token positions
-src/credit/           step-wise credit from answer geometry (ssl-diag): data.py tries, points, references; _cache.py functional
-                      cache layers; encoder.py frozen model and cue adapter; estimator.py
-                      readout, losses, self-prediction target; train.py one loop for every arm; evaluate.py extract, score, pair;
-                      reader.py online reader for the policy trainer; kernels.py fast-kernel settings fixed
-                      by kernel_table/ (chosen by agreement with float32), verified before every save, fingerprint in outputs
-src/credit_studies/   studies on saved tries, one folder per question; README.md lists every file. Run a program as
-                      python -m credit_studies.<folder>.<module>. yardstick.py ranking rules; band_table.py table of readers;
-                      spr/ self-predictive trainer and value test; next_state/ later-state learner; span_change/ span-change head;
-                      peer_readout/, own_ending/, peer_banks/ readout studies; policy_replay/ policy pilot scoring;
-                      intermediate_target/ window-mean cache; reader_checks/ checks that a change left results unchanged
+src/credit/           data.py groups tries and prefix positions. encoder.py runs the cue adapter and _cache.py branches
+                      the decoder cache. estimator.py defines the readout and losses. train.py runs training.
+                      forecast.py scores one prefix from its peers. reader.py supplies online values to the policy trainer.
+                      extract.py saves prefix and reference states. evaluate.py scores them and compares readers.
+                      metrics.py scores spans and resamples problems.
+                      kernels.py checks the fast-kernel settings in kernel_table/ and records their fingerprint.
+src/credit_studies/   band_table.py compares readers on saved tries. yardstick.py defines the ranking rules.
+                      policy_replay/ scores the policy pilot. intermediate_target/ builds the later-state window means.
+                      README.md lists the programs.
 cluster/              launch.py (log gate, queue choice, sbatch), run.sbatch, zero3.yaml, setup.sh, hooks/post-commit
 tests/                shape + smoke tests in shape_rl/, credit/, credit_studies/<folder>/ (mocked hub/lm-eval; `-m slow` runs
                       a tiny real GRPO step); credit/test_training_exact.py fixes exact results of short training runs
