@@ -74,3 +74,5 @@ HYPOTHESIS: it is shown that models can effectively encode the predicted next st
 - 2026-11-24 16:49 `spr-attr-qwen-activations`: use gradient attribution-style methods to train an encoder over weight-space activations, where the weights that are considered "positive" are picked out by gradient attribution over a certain percentage threshold
     - ABL1 `spr-attr-qwen-act-naive`: present a set of questions and conduct rollouts / get teacher-forced cross-entropy scores compared against gold reasoning traces and answers; train an encoder on which activations, then based on the token activations, see if there are any patterns
     *NOTE*: this is likely for later on, where once we have specific tokens that are important or not, we can use this as a learned latent space to classify; we first need to understand how to assign credit across tokens and estimate the value function a priori
+
+- 2026-11-29 00:17 `spr-grpo-plain` `spr-grpo-chunkweight`: does GRPO on all this stuff work finally
