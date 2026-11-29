@@ -1,0 +1,9 @@
+# @package _global_
+defaults:
+  - eval
+  - sampled_data
+  - override /objective: sampled_credit
+  - _self_
+objective:
+  estimator:
+    boundary_rule: paragraph

@@ -86,3 +86,71 @@ class Correctness:
     def __call__(self, completions, answer, completion_ids, **kwargs) -> list[float]:
         return [float(grade(c[-1]["content"], len(ids) > 0 and ids[-1] in self.stops, a) == 1)
                 for c, a, ids in zip(completions, answer, completion_ids)]
+
+
+def _first_box(tok, ids, stops):
+    """(content tokens, their text, (box start char, box end char, argument) of the first nonempty box or None)."""
+    content = ids[:-1] if len(ids) and ids[-1] in stops else ids
+    text = tok.decode(content, clean_up_tokenization_spaces=False)
+    for match in re.finditer(r"\\boxed", text):
+        box = _boxed_at(text, match.start())
+        if box and box[1].strip():
+            return content, text, (match.start(), *box)
+    return content, text, None
+
+
+def first_answer(tok, ids, stops):
+    """Token offsets (start, exclusive end) and argument of the first nonempty box."""
+    from bisect import bisect_left
+
+    content, text, box = _first_box(tok, ids, stops)
+    if box is None:
+        return len(ids), len(ids), None
+
+    def token_end(char_end):
+        # A partial UTF-8 character can decode to a replacement character of the same length.
+        prefix = text[:char_end]
+        return bisect_left(range(len(content) + 1), True,
+                           key=lambda n: tok.decode(content[:n], clean_up_tokenization_spaces=False).startswith(prefix))
+
+    start, end, argument = box
+    return token_end(start + 1) - 1, token_end(end), argument
+
+
+def answer_matches(gold, argument):
+    """The historical first-answer grader counts a parser failure as a failed match."""
+    try:
+        return _match(str(gold), argument)
+    except Exception:
+        return False
+
+
+def first_grade(gold, argument):
+    return float(argument is not None and answer_matches(gold, argument))
+
+
+class FirstBoxCorrectness:
+    """Share the generation's token boundaries between the reward and the TRL loss."""
+    __name__ = "correctness"
+
+    def __init__(self, model_path):
+        from transformers import AutoTokenizer
+
+        self.tokenizer = AutoTokenizer.from_pretrained(model_path)
+        self.stops = stop_ids(self.tokenizer, model_path)
+
+    def boundaries(self, completion_ids):
+        return [first_answer(self.tokenizer, ids, self.stops) for ids in completion_ids]
+
+    def __call__(self, completion_ids, answer, first_box=None, **kwargs):
+        boxes = self.boundaries(completion_ids) if first_box is None else first_box
+        return [first_grade(gold, arg) for gold, (_, _, arg) in zip(answer, boxes)]
+
+    def grade_ids(self, completion_ids, answer):
+        """The same grade from one decode per try, without the token offsets that only the loss mask needs."""
+        boxes = (_first_box(self.tokenizer, ids, self.stops)[2] for ids in completion_ids)
+        return [first_grade(gold, box and box[2]) for gold, box in zip(answer, boxes)]
+
+    @staticmethod
+    def loss_mask(completion_ids, boxes):
+        return [[1] * end + [0] * (len(ids) - end) for ids, (_, end, _) in zip(completion_ids, boxes)]

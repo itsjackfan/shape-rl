@@ -26,6 +26,14 @@ def code_hash() -> str:
     return h.hexdigest()[:12]
 
 
+def accumulation(prompts, generations, micro_batch, ranks):
+    steps, remainder = divmod(prompts * generations, micro_batch * int(ranks))
+    if remainder:
+        raise ValueError("prompts per update must give a whole number of gradient accumulation steps")
+    return steps
+
+
+OmegaConf.register_new_resolver("accumulation", accumulation, replace=True)
 OmegaConf.register_new_resolver("git_branch", exp_name, replace=True)
 OmegaConf.register_new_resolver("add", lambda *x: sum(x), replace=True)
 

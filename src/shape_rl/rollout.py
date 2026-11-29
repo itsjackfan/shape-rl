@@ -63,16 +63,16 @@ class Engine:
     position {id: (logprob, rank)}. Sampling is pure pi (temperature only, no top-p/top-k); stops = tokenizer eos +
     generation_config eos ids."""
 
-    def __init__(self, cfg, stops):
+    def __init__(self, cfg, stops, pretrained=None):
         from vllm import LLM
 
         R, self.stops, self.ids = cfg.rollout, sorted(stops), itertools.count()
-        self.llm = LLM(model=cfg.model.path, dtype="bfloat16", seed=cfg.seed, generation_config="vllm",
+        self.llm = LLM(model=str(pretrained or cfg.model.path), dtype="bfloat16", seed=cfg.seed, generation_config="vllm",
                        gpu_memory_utilization=R.gpu_memory_utilization, max_model_len=R.max_prompt_len + cfg.model.max_new_tokens + 1,
                        enable_prefix_caching=R.prefix_caching, max_num_seqs=R.max_num_seqs,
                        limit_mm_per_prompt={"image": 0, "video": 0})
 
-    def run(self, prompts, n, max_tokens, temperature, keys, on_done, save, every=60.0):
+    def run(self, prompts, n, max_tokens, temperature, keys, on_done, save, every=60.0, seeds=None):
         """Continuous batching over all prompts whose key is not None; save() at most every `every` s (preemption checkpoint)."""
         from vllm import SamplingParams, TokensPrompt
         from vllm.sampling_params import RequestOutputKind
@@ -83,7 +83,7 @@ class Engine:
                 r = f"r{next(self.ids)}"
                 rid[r] = k
                 eng.add_request(r, TokensPrompt(prompt_token_ids=p), SamplingParams(
-                    n=n, temperature=temperature, top_p=1.0, max_tokens=m, stop_token_ids=self.stops, detokenize=False,
+                    n=n, seed=seeds[k] if seeds is not None else None, temperature=temperature, top_p=1.0, max_tokens=m, stop_token_ids=self.stops, detokenize=False,
                     output_kind=RequestOutputKind.FINAL_ONLY))
         last = time.time()
         while eng.has_unfinished_requests():

@@ -52,7 +52,7 @@ class WandbLogger(TrainerCallback):
         self.run = wandb.init(project=cfg.wandb.project, entity=cfg.wandb.entity, mode=cfg.wandb.mode, group=cfg.exp,
                               job_type=job, name=name, id=run_id, resume="allow", dir=str(run_dir),
                               config=OmegaConf.to_container(cfg, resolve=True))
-        self.run.define_metric("test/*", step_metric="test/flops")
+        self.run.define_metric("test/*", step_metric=cfg.wandb.get("eval_step_metric", "test/flops"))
         id_file.write_text(self.run.id)
         self.last = None  # (time, step, num_tokens)
 

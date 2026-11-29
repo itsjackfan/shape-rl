@@ -1,0 +1,19 @@
+# @package _global_
+defaults:
+  - train
+  - sampled_data
+  - override /objective: sampled_credit
+  - _self_
+objective:
+  estimator:
+    boundary_rule: paragraph
+train:
+  use_vllm: true
+  max_steps: ???
+  save_strategy: steps
+  save_steps: ${train.max_steps}
+  save_only_model: true
+budget:
+  max_flops: null
+diag:
+  optim_every: 1

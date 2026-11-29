@@ -183,6 +183,11 @@ class Encoder:
         for adapter in self._adapters:
             adapter.randomize(scale, generator)
 
+    @torch.no_grad()
+    def total_size(self, group='cue'):
+        """Frobenius size of the group's weight change over all adapted matrices together."""
+        return float(torch.sqrt(sum(adapter.size(group) ** 2 for adapter in self._adapters)))
+
     def sizes(self):
         result = {}
         with torch.no_grad():
@@ -233,6 +238,17 @@ class Encoder:
             return hidden[0, -1].float()
         finally:
             self.mode('off')
+
+    @torch.no_grad()
+    def read_alone(self, chunks, batch=32):
+        """Frozen cue states of token chunks read ALONE: each chunk starts from an empty cache at position zero and
+        is followed by the answer cue, adapters off. The reading keeps word order and knows nothing of the text
+        before the chunk (the chunk arm's input)."""
+        states = []
+        for start in range(0, len(chunks), batch):
+            caches = [(self.extend(chunk, None), None) for chunk in chunks[start:start + batch]]
+            states.append(self.branch_batch(caches, adapter='off'))
+        return torch.cat(states)
 
     def read(self, prompt, response, end, stream=False, stream_prompt=True, grad=False,
              reference=False, chunked=True, positions=None, snapshots=True):

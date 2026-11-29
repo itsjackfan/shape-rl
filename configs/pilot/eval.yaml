@@ -1,0 +1,11 @@
+# @package _global_
+defaults:
+  - /objective: step_credit
+  - /data/train: [answer_diverse]
+  - /rollout: default
+model:
+  max_new_tokens: 16384
+eval:
+  first_box_draws: 4
+  temperature: 1.0
+  delete_evaluated: false

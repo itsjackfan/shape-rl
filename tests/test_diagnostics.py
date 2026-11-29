@@ -116,6 +116,20 @@ def test_adv_profile_known_cases():
     assert flat["pos0"] == pytest.approx(flat["pos4"], abs=0.35) and "logp_cov" not in flat
 
 
+def test_sequence_weight_metrics():
+    from shape_rl.trainer import sequence_weight_metrics, sequence_weight_rows
+
+    out = {
+        "importance_sampling_ratio": torch.tensor([[2.0], [0.0], [1.0], [0.0]]),
+        "completion_mask": torch.tensor([[1, 1, 0, 0], [1, 1, 1, 1], [1, 1, 1, 0], [1, 1, 1, 1]]),
+        "tool_mask": torch.tensor([[1, 1, 1, 1], [1, 0, 0, 0], [1, 1, 1, 1], [1, 1, 1, 0]]),
+    }
+    assert sequence_weight_metrics(sequence_weight_rows(out)) == pytest.approx({
+        "zero_share": 0.5, "ess_share": 0.45, "zero_len": 2, "kept_len": 2.5,
+        "p10": 1.1, "p50": 1.5, "p90": 1.9,
+    })
+
+
 @pytest.mark.slow
 def test_train_smoke_diag(cfg_factory, monkeypatch):
     """One real step of a hidden-state estimator with every diagnostic on logs them, and writes the samples."""

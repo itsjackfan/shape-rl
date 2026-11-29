@@ -5,10 +5,10 @@ import hydra
 from accelerate import PartialState
 from hydra.utils import instantiate
 from omegaconf import OmegaConf
-from transformers import AutoTokenizer
 from trl import GRPOConfig
 
 from shape_rl import data, paths
+from shape_rl.advantage import ConservedStep
 from shape_rl.tracking import WandbLogger
 from shape_rl.trainer import ShapeTrainer, last_complete_checkpoint
 
@@ -20,35 +20,71 @@ def grpo_kwargs(cfg) -> dict:
     return {**c(cfg.model.get("trl")), **c(cfg.train), **c(cfg.objective.trl)}
 
 
-def train_dataset(cfg):
+def train_dataset(cfg, reader=None):
     """Train prompts whose chat-templated length is <= max_prompt_len tokens (the rule of rollout.py)."""
-    tok = AutoTokenizer.from_pretrained(cfg.model.path)
-    fits = lambda x: len(data.chat_prompt_ids(tok, x["prompt"], cfg.model.chat_template_kwargs)) <= cfg.max_prompt_len
-    return data.load_train(cfg.data.train).filter(fits)
+    reader = reader or data.pilot_reader(cfg)
+    if reader:
+        train, _ = data.pilot_datasets(cfg, reader)
+        return train
+    return data.filter_prompt_length(data.load_train(cfg.data.train), cfg.model, cfg.max_prompt_len)
 
 
 def run(cfg):
     paths.guard(cfg)
     out, state = paths.run_dir(cfg), PartialState()
+    if cfg.get("diag") and cfg.diag.get("reader_smoke"):
+        import credit
+        import shape_rl
+
+        for module in (shape_rl, credit):
+            directory = Path(module.__file__).resolve().parent
+            if directory != paths.ROOT / "src" / module.__name__:
+                raise RuntimeError(f"smoke imported {module.__name__} from {directory}")
+            print(f"[smoke rank {state.process_index}] {module.__name__} imported from {directory}", flush=True)
+    ckpt = last_complete_checkpoint(out)
+    config_path = out / "config.yaml"
+    reader = data.pilot_reader(cfg)
+    identity = data.policy_reader_identity(cfg, reader, config_path, ckpt, training=True)
+    rows = train_dataset(cfg, reader) if reader else None
     if state.is_main_process:
         paths.job_dir(out)
-        OmegaConf.save(cfg, out / "config.yaml", resolve=True)
+        if not reader or not config_path.exists():
+            saved = OmegaConf.to_container(cfg, resolve=True)
+            if reader:
+                saved["reader_identity"] = identity
+            temp = out / "config.yaml.tmp"
+            OmegaConf.save(saved, temp)
+            temp.replace(config_path)
     state.wait_for_everyone()
-    ckpt = last_complete_checkpoint(out)  # non-None only after a requeue
     if ckpt and cfg.budget.max_flops and json.loads((Path(ckpt) / "flops.json").read_text())["flops"] >= cfg.budget.max_flops:
         print(f"[train] {ckpt} already reached budget.max_flops; nothing to train", flush=True)  # preempted after the last save
         return None
 
     args = GRPOConfig(output_dir=str(out), run_name=f"{cfg.exp}/{cfg.ablation}", report_to="none", seed=cfg.seed, **grpo_kwargs(cfg))
     budget = OmegaConf.to_container(cfg.budget, resolve=True)
+    diag = OmegaConf.to_container(cfg.diag, resolve=True) if cfg.get("diag") else None
+    estimator = instantiate(cfg.objective.estimator)
+    if rows is None:
+        rows = train_dataset(cfg)
     trainer = ShapeTrainer(model=cfg.model.path, reward_funcs=[instantiate(r) for r in cfg.objective.rewards.values()], args=args,
-                           train_dataset=train_dataset(cfg), estimator=instantiate(cfg.objective.estimator),
-                           dynamic_sampling=cfg.objective.dynamic_sampling, budget=budget,
-                           diag=OmegaConf.to_container(cfg.diag, resolve=True) if cfg.get("diag") else None)
+                           train_dataset=rows, estimator=estimator,
+                           dynamic_sampling=cfg.objective.dynamic_sampling, budget=budget, diag=diag)
     logger = WandbLogger(cfg, out) if state.is_main_process else None
     if logger:
         trainer.add_callback(logger)
+        if trainer.first_box is not None:
+            from credit import kernels
+            metrics = {"policy/kernel_fingerprint": kernels.fingerprint()}
+            if isinstance(estimator, ConservedStep):
+                metrics["policy/reader_overlap"] = json.loads(rows.info.description)
+            logger.log(metrics)
     trainer.train(resume_from_checkpoint=ckpt)
+    if (diag or {}).get("reader_smoke") and state.is_main_process:
+        update = next(row for row in trainer.state.log_history if "step_time" in row)
+        movement = max(v for k, v in update.items() if k.startswith("optim/update_rel/"))
+        assert movement > 0, "no observed optimizer weight change"
+        print(f"[smoke] optimizer_step={update['step']} max_relative_weight_change={movement:.3g} "
+              f"seconds_per_update={update['step_time']:.2f}", flush=True)
     if logger:
         logger.finish()
     return trainer

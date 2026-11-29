@@ -1,0 +1,10 @@
+# @package _global_
+defaults: [train, _self_]
+prompts_per_update: 15  # 60 tries per rank on two GPUs; tries 56 through 63 share one prompt.
+diag:
+  reader_smoke: true
+train:
+  max_steps: 1
+  save_strategy: "no"
+budget:
+  max_flops: null

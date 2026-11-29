@@ -23,6 +23,20 @@ class PositionGroup(NamedTuple):
     loss_N: np.ndarray
 
 
+class FutureStates(NamedTuple):
+    valid_N: np.ndarray
+    states_ND: np.ndarray
+
+    def bank(self, loss_rows):
+        """Indices in the loss rows and their ordinary states, in the same try order."""
+        selected = np.flatnonzero(self.valid_N[loss_rows])
+        if len(selected) >= 3:
+            states_ND = self.states_ND[loss_rows[selected]]
+            if np.isnan(states_ND[:, 0]).any():
+                raise ValueError('eligible future row is missing its label vector')
+            return selected, states_ND
+
+
 @dataclass(frozen=True)
 class Problem:
     try_rows_J: np.ndarray
@@ -50,6 +64,7 @@ class TrainingData:
     amu_D: np.ndarray
     asd_D: np.ndarray
     unm_grade: float
+    future: FutureStates | None = None
 
 
 class PointTask(NamedTuple):
@@ -66,8 +81,30 @@ class ReferenceTask(NamedTuple):
     position: int
 
 
-def _training_rows(cache: Path):
+def _future_shard(plain, shard, meta, index, horizon, label):
+    """Join this shard's cue prefixes to ordinary states by try identity and future position."""
+    if not (plain / f'done_{shard}').is_file():
+        raise FileNotFoundError(f'incomplete ordinary cache shard {plain}/{shard}')
+    keys = ['prompt_id', 'g']
+    ordinary_meta = pd.read_parquet(plain / f'meta_{shard}.parquet', columns=keys)
+    ordinary = pd.read_parquet(plain / f'index_{shard}.parquet')
+    try_J = pd.MultiIndex.from_frame(ordinary_meta).get_indexer(pd.MultiIndex.from_frame(meta[keys]))
+    wanted = pd.MultiIndex.from_arrays([try_J[index['try']], index.t + horizon])
+    row_N = pd.MultiIndex.from_frame(ordinary[['try', 't']]).get_indexer(wanted)
+    valid_N = row_N >= 0
+    filename = f'states_{shard}.npy'
+    if label == 'mean512':
+        saved_ND = np.load(plain.with_name('cache_plain_mean512_l32') / filename, mmap_mode='r')
+    else:
+        saved_ND = np.load(plain / filename, mmap_mode='r')[:, 3]
+    states_ND = np.empty((len(index), saved_ND.shape[-1]), dtype=saved_ND.dtype)
+    states_ND[valid_N] = saved_ND[row_N[valid_N]]
+    return valid_N, states_ND
+
+
+def _training_rows(cache: Path, horizon, label):
     metas, indices, states = [], [], []
+    futures = []
     offset = 0
     files = sorted(cache.glob('meta_*.parquet'), key=lambda f: int(f.stem.split('_')[1]))
     for file in files:
@@ -79,11 +116,13 @@ def _training_rows(cache: Path):
         saved_NLD = np.load(cache / f'states_{shard}.npy', mmap_mode='r')
         # Preserve the advanced indexing and layer-32 selection of cat_train.load.
         states.append(np.asarray(saved_NLD[np.arange(len(index)), 3]))
+        if horizon:
+            futures.append(_future_shard(cache.with_name('cache_plain'), shard, meta, index, horizon, label))
         indices.append(index.assign(**{'try': index['try'] + offset}))
         metas.append(meta)
         offset += len(meta)
-    return (pd.concat(metas, ignore_index=True), pd.concat(indices, ignore_index=True),
-            np.concatenate(states))
+    future = FutureStates(*map(np.concatenate, zip(*futures))) if futures else None
+    return pd.concat(metas, ignore_index=True), pd.concat(indices, ignore_index=True), np.concatenate(states), future
 
 
 def _targets(meta: pd.DataFrame):
@@ -126,9 +165,9 @@ def _problems(cen_N, tri_N, tt_N, pcode_J, kept_J, first_J, t1_row_J, split_J, e
     return problems
 
 
-def pool(cache: Path) -> TrainingData:
+def pool(cache: Path, future_horizon=0, future_label='single') -> TrainingData:
     """Load saved layer-32 states with the original training order and statistics."""
-    meta, index, states_ND = _training_rows(Path(cache))
+    meta, index, states_ND, future = _training_rows(Path(cache), future_horizon, future_label)
     meta, unmatched = _targets(meta)
     tri_N, tt_N = index['try'].values, index.t.values
     end_J = meta.T1.values
@@ -143,6 +182,8 @@ def pool(cache: Path) -> TrainingData:
     first_J = np.where(
         np.nan_to_num(written_J, nan=-1) >= 0, written_J, end_J,
     ).astype(np.int64)
+    if future is not None:
+        future.valid_N[:] &= tt_N + future_horizon < np.minimum(first_J, end_J)[tri_N]
     pcode_J = pd.factorize(meta.prompt_id.values)[0]
     train_J = meta.split.values == 'train'
 
@@ -159,7 +200,7 @@ def pool(cache: Path) -> TrainingData:
     problems = _problems(cen_N, tri_N, tt_N, pcode_J, kept_J, first_J, t1_row_J, meta.split.values, end_J)
     unm_grade = float(np.mean([grade for split, grade in unmatched if split == 'train']))
     return TrainingData(meta, tri_N, tt_N, t1_row_J, kept_J, first_J, pcode_J, states_ND,
-                        problems, xmu_D, xsd_D, amu_D, asd_D, unm_grade)
+                        problems, xmu_D, xsd_D, amu_D, asd_D, unm_grade, future)
 
 
 def plant_marks(data: TrainingData, frac: float, acc: float, seed: int = 777) -> dict[int, int]:

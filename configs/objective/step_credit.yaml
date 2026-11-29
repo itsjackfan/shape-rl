@@ -1,0 +1,13 @@
+defaults: [grpo, _self_]
+estimator:
+  _target_: shape_rl.advantage.ConservedStep
+  weight: ???
+  window: null
+  clip: null  # Absolute cap on |L_i (q_it - mean_i)| before weight and reward-std scaling.
+  checkpoint: /n/netscratch/kempner_krajan_lab/Lab/kzheng/shape-rl/outputs/ssl-diag/anscat/adapter/runs_iter/ext_spr_s1/update_1800.pt
+  readout: /n/netscratch/kempner_krajan_lab/Lab/kzheng/shape-rl/outputs/ssl-diag/anscat/adapter/v2/readout0.pt
+rewards:
+  correctness:
+    _target_: shape_rl.rewards.FirstBoxCorrectness
+trl:
+  mask_truncated_completions: false

@@ -4,7 +4,9 @@ Dimensions: N points, S spans, P problems, R bootstrap resamples,
 A answered references, C candidate answers, D hidden features, Q coefficients.
 """
 import argparse
+from importlib.util import find_spec
 import json
+import math
 import os
 from pathlib import Path
 import time
@@ -16,7 +18,7 @@ from scipy.stats import spearmanr
 
 from . import kernels
 from .data import comp_points, score_points, tasks
-from .estimator import Readout
+from .estimator import Readout, STEP, peer_cosines, peer_scores
 
 BINS = [
     "before, ends <= 256 tokens before",
@@ -92,6 +94,10 @@ def score(which, folder, readout0, ck, out_json):
     computed_with = {str(z["kernels"]) if "kernels" in z.files else "unrecorded" for z in shards}
     if len(computed_with) > 1:
         raise ValueError(f"{folder}: shards computed with different kernels {sorted(computed_with)}")
+    # Before precision was recorded, extraction always used the bfloat16 reader.
+    precisions = {str(z["precision"]) if "precision" in z.files else "bfloat16" for z in shards}
+    if len(precisions) > 1:
+        raise ValueError(f"{folder}: shards computed with different precisions {sorted(precisions)}")
     states = {
         k: np.concatenate([z[k] for z in shards])
         for k in ("keys", "ts", "on", "off", "akeys_p", "akeys_g", "aon", "aoff")
@@ -127,7 +133,7 @@ def _values(points, meta, states, readout, checkpoint, which):
         "cmp": np.asarray(readout["comparator"]),
     }
     unm = float(readout["unm_grade"])
-    handle = checkpoint.get("handle")  # the coverage handle, read only with the arm's own readout numbers
+    handle = checkpoint.get("handle")
     keys_N = points.trace_id.values
     prob_N, tries_N = points.prompt_id.values, points.g.values.astype(int)
     srow = {(str(k), int(t)): row for row, (k, t) in enumerate(zip(states["keys"], states["ts"]))}
@@ -157,6 +163,9 @@ def _values(points, meta, states, readout, checkpoint, which):
         for name, (kp, ka, kr) in combos.items():
             anchors_AD = np.stack([stda[ka][arow[(problem, g)]] for g in ans])
             q_Q = par[kr]
+            peer_match = len(q_Q) in (7, 8)
+            if peer_match:
+                peer_readout = Readout.from_peer_checkpoint(q_Q)
             for row in ix_N:
                 if rows_N[row] < 0:
                     continue
@@ -174,17 +183,25 @@ def _values(points, meta, states, readout, checkpoint, which):
                     peers = _nearest(peers, tries_N, t_N, row)
                 if not peers:
                     continue
-                x_D = stdp[kp][rows_N[row]] - np.mean([stdp[kp][rows_N[peer]] for peer in peers], 0)
                 oth = [k for k, g in enumerate(ans) if g != i]
-                if not oth:
+                if len(oth) < 2:
                     continue
-                mean_D = anchors_AD[oth].mean(0)  # the mean of the answered tries other than i
-                centered_AD = anchors_AD[oth] - mean_D
+                point_D = stdp[kp][rows_N[row]]
+                refs_AD = anchors_AD[oth]
                 categories_A = np.array([cat_of[(problem, ans[k])] for k in oth])
                 grades_A = np.array([y_of[(problem, ans[k])] for k in oth])
+                if peer_match:
+                    peers.sort(key=lambda row: tries_N[row])
+                    raw_refs_AD = np.stack([states["a" + ka][arow[(problem, ans[k])]] for k in oth])
+                    values[name][row] = _peer_value(
+                        states[kp][rows_N[row]], states[kp][rows_N[peers]], raw_refs_AD,
+                        (xsd_D, asd_D), categories_A, grades_A, t_N[row], peer_readout, unm)
+                    continue
+                x_D = point_D - np.mean([stdp[kp][rows_N[peer]] for peer in peers], 0)
+                centered_AD = refs_AD - refs_AD.mean(0)
                 values[name][row] = _value(
                     centered_AD, x_D, categories_A, grades_A, t_N[row], q_Q, unm,
-                    handle if kr == "on" else None,
+                    handle if kr == "on" else None, absolute=(point_D, refs_AD),
                 )
 
     _average(values, keys_N, t_N)
@@ -216,10 +233,34 @@ def _average(values, keys_N, t_N):
         values[k + ", averaged over 768 tokens"] = averaged_N
 
 
-def _value(centered_AD, x_D, categories_A, grades_A, t, q_Q, unm, handle=None):
-    """Evaluation keeps the legacy norm-product epsilon, unlike training normalization. handle: the checkpoint's
-    coverage handle ({'direction', 'unseen'}) or None."""
-    cosine_A = (centered_AD @ x_D) / (np.linalg.norm(centered_AD, axis=1) * np.linalg.norm(x_D) + 1e-9)
+def _mismatch(point_D, refs_AD, categories_A, cands, handle):
+    x_D = point_D - np.asarray(handle["point_centre"])
+    bank_AD = refs_AD - np.asarray(handle["reference_centre"])
+    unit_D = x_D / np.maximum(np.linalg.norm(x_D), 1e-12)
+    unit_AD = bank_AD / np.maximum(np.linalg.norm(bank_AD, axis=1, keepdims=True), 1e-12)
+    cosine_A = unit_AD @ unit_D
+    return 1 - max(cosine_A[categories_A == c].mean() for c in cands)
+
+
+@torch.no_grad()
+def _peer_value(point_D, peers_ND, refs_AD, spreads, categories_A, grades_A, t, readout, unmatched):
+    """Read a frozen peer checkpoint with the training scores and logits."""
+    membership_CA = np.unique(categories_A)[:, None] == categories_A
+    point, peers, refs, xsd, asd = (torch.as_tensor(a, dtype=torch.float32)
+                                    for a in (point_D, peers_ND, refs_AD, *spreads))
+    score_C, count_C, miss = peer_scores(point, peers, refs, (xsd, asd), torch.from_numpy(membership_CA))
+    position = score_C.new_tensor([math.log1p(t / STEP)])
+    logits = readout.logits(score_C[None], count_C[None], position, unseen_cos=miss[None])
+    grades_C = [grades_A[mask_A].mean() for mask_A in membership_CA]
+    return float(logits[0].softmax(0).numpy() @ np.append(grades_C, unmatched))
+
+
+def _value(centered_AD, x_D, categories_A, grades_A, t, q_Q, unm, handle=None, absolute=None):
+    """Value of pre-centred inputs, also used by offline diagnostic scripts."""
+    if len(q_Q) in (7, 8):
+        cosine_A = peer_cosines(torch.as_tensor(x_D), torch.as_tensor(centered_AD)).numpy()
+    else:
+        cosine_A = (centered_AD @ x_D) / (np.linalg.norm(centered_AD, axis=1) * np.linalg.norm(x_D) + 1e-9)
     cands = sorted(set(categories_A))
     u = np.log1p(t / 256)
     scores_C = np.array([cosine_A[categories_A == cc].mean() for cc in cands])
@@ -228,9 +269,12 @@ def _value(centered_AD, x_D, categories_A, grades_A, t, q_Q, unm, handle=None):
 
     unseen = None
     if handle is not None:
-        direction_D = np.asarray(handle["direction"], np.float32)
-        cosine = float(x_D @ direction_D / (np.linalg.norm(x_D) * np.linalg.norm(direction_D) + 1e-9))
-        unseen = (np.asarray(handle["unseen"]), cosine)
+        if handle.get("kind") == "match":
+            feature = _mismatch(*absolute, categories_A, cands, handle)
+        else:
+            direction_D = np.asarray(handle["direction"], np.float32)
+            feature = float(x_D @ direction_D / (np.linalg.norm(x_D) * np.linalg.norm(direction_D) + 1e-9))
+        unseen = (np.asarray(handle["unseen"]), feature)
     logits_C = Readout.numpy_logits(q_Q, scores_C, count_C, u, unseen)
     probability_C = np.exp(logits_C - logits_C.max())
     probability_C /= probability_C.sum()
@@ -465,10 +509,17 @@ def _extract_rows(encoder, requests, placements, references):
 
 
 @torch.no_grad()
-def extract(which, checkpoint, folder, problems=None, limit=None):
-    """Write one legacy-compatible shard per rank, with the kernels' fingerprint. Both reads use the same token
+def extract(which, checkpoint, folder, problems=None, limit=None, precision="bfloat16"):
+    """Write one shard per rank with forward precision and kernel fingerprint. Both reads use the same token
     boundaries. Each rank overwrites its own shard, so a requeued job reruns cleanly; shards of a run with more ranks
     would survive and score would read them with this run's, so their presence stops the run before any rank writes."""
+    if precision not in ("bfloat16", "float32"):
+        raise ValueError(f"unknown extraction precision {precision!r}")
+    if precision == "float32" and kernels.FAST:
+        raise ValueError("float32 extraction requires standard kernels. Unset FLA_DIR to disable the bfloat16 table.")
+    if precision == "float32" and any(find_spec(pkg) for pkg in ("fla", "causal_conv1d")):
+        raise ValueError("float32 extraction requires a Python path without fla or causal_conv1d")
+
     from .encoder import Encoder
     import torch.distributed as dist
 
@@ -477,11 +528,11 @@ def extract(which, checkpoint, folder, problems=None, limit=None):
     stale = [path for rank, path in _shards(folder, which) if rank >= count]
     if stale:
         raise FileExistsError(f"{folder} holds {len(stale)} {which} shards of a run with more than {count} ranks")
-    local = int(os.environ.get("LOCAL_RANK", "0"))
+    local = int(os.environ.get("LOCAL_RANK", "0")) % torch.cuda.device_count()  # several ranks may share a GPU
     torch.cuda.set_device(local)
     distributed = count > 1
-    if distributed:
-        dist.init_process_group("nccl")
+    if distributed:  # NCCL refuses two ranks on one GPU; gloo carries the barrier when ranks share GPUs
+        dist.init_process_group("gloo" if count > torch.cuda.device_count() else "nccl")
     rank, world = (dist.get_rank(), dist.get_world_size()) if distributed else (0, 1)
     start = time.monotonic()
 
@@ -493,6 +544,9 @@ def extract(which, checkpoint, folder, problems=None, limit=None):
     encoder = Encoder(r=r, alpha=r, stream_rank=stream_rank, stream=stream, dev=f"cuda:{local}")
     encoder.load_state_dict(saved)
     del saved
+    if precision == "float32":
+        # Widen the deployed weights and buffers so only the forward arithmetic changes.
+        encoder.model.float()
     placements = (stream, stream and bool(recipe.get("stream_prompt", 1)),
                   "both" if stream and recipe.get("stream_cue", 0) else "cue")
     if limit is None and os.environ.get("EVAL_LIMIT"):
@@ -508,7 +562,8 @@ def extract(which, checkpoint, folder, problems=None, limit=None):
     kernels.verify()
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / f"states_{which}_{rank}.npz"
-    np.savez(path, kernels=np.array(kernels.fingerprint()), keys=np.array([k for k, _ in keys], dtype=object),
+    np.savez(path, precision=precision, kernels=np.array(kernels.fingerprint()),
+             keys=np.array([k for k, _ in keys], dtype=object),
              ts=np.array([t for _, t in keys], dtype=int), on=matrix(on), off=matrix(off),
              akeys_p=np.array([p for p, _ in anchors], dtype=object),
              akeys_g=np.array([g for _, g in anchors], dtype=int), aon=matrix(aon), aoff=matrix(aoff))
@@ -529,6 +584,8 @@ def main(argv=None):
     extraction.add_argument("folder", type=Path)
     extraction.add_argument("--problems", type=int)
     extraction.add_argument("--limit", type=int)
+    extraction.add_argument("--precision", choices=("bfloat16", "float32"), default="bfloat16",
+                            help="Forward precision of the entire reader. Float32 requires standard kernels.")
     scoring = modes.add_parser("score")
     scoring.add_argument("which", choices=("comp", "old"))
     scoring.add_argument("folder", type=Path)

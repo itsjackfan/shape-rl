@@ -1,13 +1,16 @@
 """Fitted movement screen for conditional two-prefix assignment, on frozen cue states (CPU, no training).
 
-Usage: PYTHONPATH=<repo>/src python movement_screen.py OUT_JSON
+Usage: PYTHONPATH=<repo>/src python movement_screen.py OUT_JSON SPAN [SPANS_DIR]
 
-Question (approved 2026-11-26): across a far 1,024-token span, does the change of the two-prefix assignment margin
-predict which try wrote which answer, beyond an equally flexible model of the earlier margin, on held-out problems?
+Question (approved 2026-11-26): across a far span of SPAN tokens (1,024 first; 2,048 and 4,096 as a check of that
+fixed choice), does the change of the two-prefix assignment margin predict which try wrote which answer, beyond an
+equally flexible model of the earlier margin, on held-out problems?
 
 Input: the two-prefix screen's pair-position margins (diag/two_prefix_2026-11-25/{training,checking}.positions.parquet).
 For tries i, j of one problem with different answers, D(t) is the assignment margin at position t, oriented so that
-D > 0 favours the right assignment. A span t -> t + 1,024 with the same pair at both ends gives (D_a, D_b).
+D > 0 favours the right assignment. A span t -> t + SPAN with the same pair at both ends gives (D_a, D_b). With
+SPANS_DIR, the spans come from SPANS_DIR/{training,checking}.spans.parquet instead (fixed_peer_margins.py: both margins
+centred on the same peers).
 Models of the right assignment's log odds f; the order of the two answers is arbitrary, so every f is odd in D and has
 no intercept; the loss is log(1 + exp(-f)):
     early             b1 D_a
@@ -33,7 +36,7 @@ import pandas as pd
 from scipy.optimize import minimize
 
 from credit.data import A_ROOT
-from two_prefix_screen import SPAN, _ci
+from two_prefix_screen import _ci
 
 SCREEN = A_ROOT / 'adapter/diag/two_prefix_2026-11-25'
 CACHE = A_ROOT / 'cache_cue'
@@ -48,15 +51,20 @@ def try_meta():
     return pd.concat([pd.read_parquet(f, columns=['y1', 'cat']) for f in done], ignore_index=True)
 
 
-def spans(positions, meta):
+def joined(positions, span):
     """One row per pair and span start with the pair present at both ends; end bin from the nearer first answer."""
     start = positions.set_index(['problem', 't', 'i', 'j'])
-    end = positions.assign(t=positions.t - SPAN).set_index(['problem', 't', 'i', 'j'])
+    end = positions.assign(t=positions.t - span).set_index(['problem', 't', 'i', 'j'])
     both = start.join(end[['D', 'bin']].add_suffix('_b'), how='inner').reset_index()
-    assert (meta.cat.values[both.i] != meta.cat.values[both.j]).all()  # the try index matches the screen's
-    return both.assign(D_a=both.D, u_a=np.log1p(both.t / 256), end_bin=both.bin_b,
-                       grades=np.where(meta.y1.values[both.i] == meta.y1.values[both.j], 'same grade',
-                                       'different grades'))
+    return both.rename(columns={'D': 'D_a', 'bin_b': 'end_bin'})
+
+
+def annotated(frame, meta):
+    """Add the start position's log factor and the grade relation of the two tries."""
+    assert (meta.cat.values[frame.i] != meta.cat.values[frame.j]).all()  # the try index matches the screen's
+    return frame.assign(u_a=np.log1p(frame.t / 256),
+                        grades=np.where(meta.y1.values[frame.i] == meta.y1.values[frame.j], 'same grade',
+                                        'different grades'))
 
 
 def features(frame, model):
@@ -134,14 +142,17 @@ def cell_block(train, check, draws, plant=False):
 
 
 def main():
-    out_json = sys.argv[1]
+    out_json, span, spans_dir = sys.argv[1], int(sys.argv[2]), (sys.argv[3:] or [None])[0]
     meta = try_meta()
-    frames = {s: spans(pd.read_parquet(SCREEN / f'{s}.positions.parquet'), meta) for s in ('training', 'checking')}
-    draws = {}
-    for s, frame in frames.items():
-        probs_P = np.unique(pd.read_parquet(SCREEN / f'{s}.positions.parquet', columns=['problem']).problem.values)
+    frames, draws = {}, {}
+    for s in ('training', 'checking'):
+        positions = pd.read_parquet(SCREEN / f'{s}.positions.parquet')
+        spans = pd.read_parquet(f'{spans_dir}/{s}.spans.parquet') if spans_dir else joined(positions, span)
+        frames[s] = annotated(spans, meta)
+        probs_P = np.unique(positions.problem.values)
         draws[s] = probs_P, np.random.default_rng(0).integers(len(probs_P), size=(1000, len(probs_P)))
-    out = {'span (tokens)': SPAN, 'folds': FOLDS, 'cells': {}, 'planted far movement (control)': {}}
+    out = {'span (tokens)': span, 'spans from': spans_dir or 'two-prefix screen positions', 'folds': FOLDS,
+           'cells': {}, 'planted far movement (control)': {}}
     for (subset, end_bin), train in frames['training'].groupby(['subset', 'end_bin']):
         check = frames['checking'][(frames['checking'].subset == subset) & (frames['checking'].end_bin == end_bin)]
         name = f'{subset} | span ends {end_bin} tokens before'

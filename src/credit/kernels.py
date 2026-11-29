@@ -6,14 +6,15 @@ holds one setting per kernel and input shape, chosen by agreement with float32 (
 anscat/adapter/diag/kernel_table_2026-11-25). fla reads it in fuzzy mode: an exact shape match first, else the entry
 whose key differs only in numbers (the batch count varies with the workload; data types and flags must match).
 verify() raises when a kernel ran with a setting other than the table's; fingerprint() names the kernels a result was
-computed with.
+computed with. CREDIT_KERNEL_TABLE names another table folder for a controlled comparison of kernel settings (the
+kernel replay of 2026-11-26); every other run uses the table beside this file.
 """
 import hashlib
 import os
 import sys
 from pathlib import Path
 
-TABLE = Path(__file__).with_name('kernel_table')
+TABLE = Path(os.environ.get('CREDIT_KERNEL_TABLE') or Path(__file__).with_name('kernel_table'))
 FAST = bool(os.environ.get('FLA_DIR'))
 
 
@@ -60,16 +61,19 @@ def _tuners():
     return found.values()
 
 
-def verify():
+def verify(forward_only=False):
     """Raise if any fla kernel ran with a setting other than the one fla's own lookup gives from the table: a kernel
     or key structure the table lacks falls back to timing, as does a setting the kernel's pruning rejects. Under a
-    process group every rank must call it at the same point; all ranks raise if any rank found such a setting."""
+    process group every rank must call it at the same point; all ranks raise if any rank found such a setting.
+    forward_only: check forward kernels only. The reader inside a policy run calls it this way: the policy's own
+    training step runs backward kernels with key structures the table lacks (fla times them), and no reader state
+    passes through a backward kernel (2026-11-27: the step arm stopped at its second update on this)."""
     if not FAST:
         return
     import torch
     import torch.distributed as dist
 
-    wrong = _unpinned()
+    wrong = _unpinned(forward_only)
     if dist.is_available() and dist.is_initialized():
         count = torch.tensor([len(wrong)], device='cuda')
         dist.all_reduce(count)
@@ -79,12 +83,14 @@ def verify():
         raise RuntimeError(f'{len(wrong)} fast-kernel settings are not in {TABLE}: ' + '; '.join(wrong))
 
 
-def _unpinned():
+def _unpinned(forward_only=False):
     from fla.ops.utils.cache import AutotuneKey, load_cached_config
 
     wrong = []
     for tuner in _tuners():
         name = tuner.base_fn.__name__
+        if forward_only and '_bwd_' in name:
+            continue
         for key, config in tuner.cache.items():
             pinned = load_cached_config(name, AutotuneKey(autotune_key=key))
             used = {'kwargs': dict(config.kwargs), 'num_warps': config.num_warps, 'num_stages': config.num_stages,

@@ -26,6 +26,12 @@ SNAP=/n/netscratch/kempner_krajan_lab/Lab/kzheng/shape-rl/outputs/ssl-diag/ansca
 # cannot leave a partial snapshot that a requeued run would reuse (2026-11-20: the planted arm failed that way)
 [ -d "$SNAP" ] || { rm -rf "$SNAP.part" && mkdir -p "$SNAP.part" && find scripts/tmp_ssl-diag -maxdepth 1 -name '*.py' -exec cp -t "$SNAP.part" {} + && cp -r src "$SNAP.part"/src && mv "$SNAP.part" "$SNAP"; }
 export PYTHONPATH=$SNAP/src  # shape_rl from the snapshot too (review, approved 2026-11-17)
+# WARM is a colon-separated list of folders. Read their .npy files once in order. Cold memory-mapped random reads from
+# netscratch run at about 1 MB/s and a training job stood still for 20 minutes (2026-11-27); a sequential read takes seconds.
+if [ -n "${WARM:-}" ]; then
+  IFS=: read -r -a folders <<< "$WARM"
+  for folder in "${folders[@]}"; do cat "$folder"/*.npy > /dev/null; done
+fi
 for cmd in "$@"; do
   cmd=${cmd//scripts\/tmp_ssl-diag\//$SNAP/}
   echo "=== $cmd"

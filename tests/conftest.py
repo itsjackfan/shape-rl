@@ -21,3 +21,20 @@ def cfg_factory(tmp_path, monkeypatch):
         return cfg
 
     return make
+
+
+@pytest.fixture
+def byte_tokens():
+    """Build real ByteLevel token IDs for hand-written ASCII pieces."""
+    from tokenizers import Tokenizer, decoders, models
+    from transformers import PreTrainedTokenizerFast
+
+    def make(pieces):
+        alphabet = str.maketrans({" ": "Ġ", "\n": "Ċ", "\r": "č", "\t": "ĉ"})
+        tokens = [piece.translate(alphabet) for piece in pieces]
+        vocab = {token: index for index, token in enumerate(dict.fromkeys(tokens))}
+        backend = Tokenizer(models.BPE(vocab, []))
+        backend.decoder = decoders.ByteLevel()
+        return PreTrainedTokenizerFast(tokenizer_object=backend), [vocab[token] for token in tokens]
+
+    return make

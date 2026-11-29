@@ -1,0 +1,15 @@
+# @package _global_
+defaults:
+  - override /objective: step_credit
+  - override /data/train: [answer_diverse]
+model:
+  max_new_tokens: 16384
+prompts_per_update: 16
+train:
+  gradient_accumulation_steps: ${accumulation:${prompts_per_update},${train.num_generations},${train.per_device_train_batch_size},${oc.env:WORLD_SIZE,2}}
+  learning_rate: 1.0e-6
+  save_steps: 10
+budget:
+  max_flops: 3.75e+17
+diag:
+  reader_smoke: false
