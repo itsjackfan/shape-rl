@@ -4,6 +4,7 @@ from collections import OrderedDict
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 import torch
 from torch import nn
 
@@ -27,6 +28,16 @@ class ProjectionModel(nn.Module):
     def forward(self, input_ids, past_key_values, **kwargs):
         self.layers(input_ids[:, :, None].to(next(self.parameters()).dtype))
         return SimpleNamespace(past_key_values=past_key_values)
+
+
+@pytest.mark.parametrize("mode", [True, "typo"])
+@torch.no_grad()
+def test_encoder_rejects_unknown_adapter_mode(mode):
+    tokenizer = SimpleNamespace(encode=lambda *args, **kwargs: [1])
+    reader = encoder.Encoder(dev="cpu", model=ProjectionModel(), tokenizer=tokenizer, read_layer=1)
+    cache = reader.extend([1], None)
+    with pytest.raises(ValueError, match="adapter mode"):
+        reader.branch(cache, adapter=mode)
 
 
 def test_forward_precision_in_saved_cues(tmp_path, monkeypatch):

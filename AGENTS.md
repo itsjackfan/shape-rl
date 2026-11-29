@@ -30,9 +30,9 @@ src/credit/           data.py groups tries and prefix positions. encoder.py runs
                       the decoder cache. estimator.py defines the readout and losses. train.py runs training.
                       forecast.py scores one prefix from its peers. reader.py supplies online values to the policy trainer.
                       extract.py saves prefix and reference states. evaluate.py scores them and compares readers.
-                      metrics.py scores spans and resamples problems.
+                      metrics.py ranks spans within problems or tries and resamples whole problems.
                       kernels.py checks the fast-kernel settings in kernel_table/ and records their fingerprint.
-src/credit_studies/   band_table.py compares readers on saved tries. yardstick.py defines the ranking rules.
+src/credit_studies/   band_table.py compares readers on saved tries. yardstick.py reports problem and within-try ranks.
                       policy_replay/ scores the policy pilot. intermediate_target/ builds the later-state window means.
                       README.md lists the programs.
 cluster/              launch.py (log gate, queue choice, sbatch), run.sbatch, zero3.yaml, setup.sh, hooks/post-commit

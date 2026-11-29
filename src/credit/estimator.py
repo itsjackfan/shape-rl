@@ -21,6 +21,8 @@ from torch.nn import functional as F
 
 STEP = 256
 BINS = ['<=256', '257-1024', '>1024']
+OBJECTIVE_KEYS = ('objective_total', 'hard_answer_sum', 'hard_answer_rows',
+                  'self_prediction_sum', 'self_prediction_rows', 'later_state_sum', 'later_state_rows')
 
 
 class Readout(nn.Module):
@@ -235,6 +237,12 @@ class PassResult:
     sums: dict = field(default_factory=dict)
     centre_totals: torch.Tensor | None = None  # Rows for points and references end in their sample counts.
     mismatch_totals: torch.Tensor | None = None
+    objective_totals: torch.Tensor | None = None
+
+    @torch.no_grad()
+    def add_objective(self, **terms):
+        for key, value in terms.items():
+            self.objective_totals[OBJECTIVE_KEYS.index(key)].add_(value)
 
     def add_mismatch(self, mismatch_P, unseen_P):
         miss = mismatch_P.detach().double()
@@ -310,6 +318,9 @@ class Pass:
             logp = F.log_softmax(logits, -1)
             target, weight = self._targets(own, tgt, logp.detach(), future)
             weighted = weight * _soft_cross_entropy(target, logp)
+            result.add_objective(hard_answer_sum=loss[mask].sum(), hard_answer_rows=mask.sum(),
+                                 self_prediction_sum=(weighted - loss)[mask].sum(),
+                                 self_prediction_rows=(mask & (weight > 1)).sum())
             total = weighted[mask].sum()
             return loss[mask], total
         return loss, loss.sum()
@@ -334,6 +345,7 @@ class Pass:
         Aoff = self.encoder.cue([(handles[int(i)], None) for i in rows], adapter='off') if ro_off is not None else None
         if grad:
             result.centre_totals = ro_on.centre_totals(Aon, *self.stats[2:])
+            result.objective_totals = torch.zeros(len(OBJECTIVE_KEYS), dtype=torch.float64, device=dev)
 
         future = {}
         self._try_ids = [int(i) for i in rows]
@@ -407,7 +419,12 @@ class Pass:
             if future_bank is not None:
                 ce = self._future_term(future_bank, H[mask], own[mask], refs, handles, t, result, grad)
                 if grad:
-                    total = total + (ce - losses[future_bank[0]]).sum()
+                    replaced = losses[future_bank[0]]
+                    result.add_objective(hard_answer_sum=-replaced.sum(), hard_answer_rows=-len(replaced))
+                    if self.future_keys != 'none':
+                        result.add_objective(later_state_sum=ce.sum(), later_state_rows=len(replaced))
+                    total = total + (ce - replaced).sum()
             if grad:
+                result.add_objective(objective_total=total)
                 (total / norm).backward()
         return losses.detach()

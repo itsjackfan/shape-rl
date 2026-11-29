@@ -10,6 +10,7 @@ N points, S spans, P problems, R draws, A references, C categories or continuati
 """
 import argparse
 from collections import defaultdict
+from contextlib import ExitStack
 from typing import NamedTuple
 import json
 from pathlib import Path
@@ -19,33 +20,21 @@ import torch
 
 from . import check_reader_args
 from .data import comp_points, score_points
-from .extract import cue_states, extract, extraction_device, state_shards
-from .forecast import Forecast
+from .extract import cue_states, extract, extraction_device, load_checkpoint, state_shards
+from .forecast import Forecast, prefix_peers, reference_bank
 from .metrics import bootstrap, change_score, comparison, q95, resampled_rank, span_groups
 
 
 def score(which, folder, readout0, ck, out_json):
     """Supply shards from one extraction checkpoint and score them with its matching readout. The loader checks
-    precision and kernel settings for consistency across shards. READOUT0 supplies training statistics, adapter-off
+    precision, kernel settings, and recorded checkpoint and process identities across shards.
+    READOUT0 supplies training statistics, adapter-off
     and comparator coefficients, and the unmatched grade. The checkpoint supplies the adapted readout. Write the span
     summary to OUT_JSON and one value per method or NaN per (try ID, token position) to the sibling .values.npz."""
     readout = torch.load(readout0, weights_only=False)
-    checkpoint = torch.load(ck, weights_only=False, map_location="cpu")
+    checkpoint, digest = load_checkpoint(ck)
     check_reader_args(checkpoint.get("args", {}))
-    shards = [np.load(path, allow_pickle=True) for _, path in state_shards(folder, which)]
-    computed_with = {str(z["kernels"]) if "kernels" in z.files else "unrecorded" for z in shards}
-    if len(computed_with) > 1:
-        raise ValueError(f"{folder}: shards computed with different kernels {sorted(computed_with)}")
-    # Assume bfloat16 when a shard has no recorded precision.
-    precisions = {str(z["precision"]) if "precision" in z.files else "bfloat16" for z in shards}
-    if len(precisions) > 1:
-        raise ValueError(f"{folder}: shards computed with different precisions {sorted(precisions)}")
-    states = {
-        k: np.concatenate([z[k] for z in shards])
-        for k in ("keys", "ts", "on", "off", "akeys_p", "akeys_g", "aon", "aoff")
-    }
-    for shard in shards:
-        shard.close()
+    states = _load_states(folder, which, digest)
     points, meta = score_points(which)
     values = SavedReader(states).values(points, meta, readout, checkpoint, which)
     values_path = str(out_json).replace(".json", "") + ".values.npz"
@@ -57,6 +46,37 @@ def score(which, folder, readout0, ck, out_json):
     )
     out = _summary(points, values, which)
     Path(out_json).write_text(json.dumps(out, indent=1))
+
+
+def _load_states(folder, which, digest):
+    with ExitStack() as stack:
+        ranked = state_shards(folder, which)
+        shards = [stack.enter_context(np.load(path, allow_pickle=True)) for _, path in ranked]
+        _check_shards(folder, shards, [rank for rank, _ in ranked], digest)
+        return {
+            key: np.concatenate([shard[key] for shard in shards])
+            for key in ("keys", "ts", "on", "off", "akeys_p", "akeys_g", "aon", "aoff")
+        }
+
+
+def _check_shards(folder, shards, ranks, digest):
+    computed_with = {str(z["kernels"]) if "kernels" in z.files else "unrecorded" for z in shards}
+    if len(computed_with) > 1:
+        raise ValueError(f"{folder}: shards computed with different kernels {sorted(computed_with)}")
+    # Assume bfloat16 when a shard has no recorded precision.
+    precisions = {str(z["precision"]) if "precision" in z.files else "bfloat16" for z in shards}
+    if len(precisions) > 1:
+        raise ValueError(f"{folder}: shards computed with different precisions {sorted(precisions)}")
+    digests = {str(z['checkpoint_sha256']) if 'checkpoint_sha256' in z.files else None for z in shards}
+    worlds = {int(z['world_size']) if 'world_size' in z.files else None for z in shards}
+    if digests == worlds == {None}:
+        return
+    if None in digests or None in worlds:
+        raise ValueError(f'{folder}: shards have incomplete extraction provenance')
+    if digests != {digest}:
+        raise ValueError(f'{folder}: shards and scoring checkpoint have different checkpoint digests')
+    if len(worlds) != 1 or sorted(ranks) != list(range(next(iter(worlds)))):
+        raise ValueError(f'{folder}: extraction process counts or rank set disagree')
 
 
 class SavedQuery(NamedTuple):
@@ -85,24 +105,30 @@ class SavedReader:
         for p, g, c, y in zip(meta.prompt_id, meta.g, meta.cat, meta.y1):
             by_problem[p][int(g)] = (int(c), float(y))
         t_N, try_N = points.t.to_numpy(int), points.g.to_numpy(int)
+        first_N = points["first"].to_numpy()
         prefix_N = np.array([self._prefix.get((str(k), t), -1) for k, t in zip(points.trace_id, t_N)])
 
         for problem, rows in points.groupby("prompt_id", sort=False).indices.items():
             answer = by_problem[problem]
             answered = {g for g, (category, _) in answer.items() if category >= 0}
             end_tries = sorted(g for g in answered if (problem, g) in self._reference)
-            peer_rows = [i for i in rows if try_N[i] in answered and prefix_N[i] >= 0]
+            first_by_try = dict(zip(try_N[rows], first_N[rows]))
+            interiors = defaultdict(dict)
             for i in rows:
-                bank = [g for g in end_tries if g != try_N[i]]
-                if prefix_N[i] < 0 or len(bank) < 2:
+                if prefix_N[i] >= 0 and t_N[i] < first_N[i]:
+                    interiors[try_N[i]][t_N[i]] = prefix_N[i]
+            for i in rows:
+                bank = reference_bank(try_N[i], end_tries)
+                if prefix_N[i] < 0 or not bank:
                     continue
-                peers = _peer_rows(peer_rows, try_N, t_N, i, which)
+                active = {g for g in bank if g in first_by_try and t_N[i] < first_by_try[g]}
+                peers = prefix_peers(active, interiors, t_N[i], tolerance=128 if which == "old" else 0)
                 if not peers:
                     continue
                 ref_A = [self._reference[problem, g] for g in bank]
                 cats, grades = zip(*(answer[g] for g in bank))
-                order = np.argsort(try_N[peers], kind="stable")
-                yield SavedQuery(i, t_N[i], prefix_N[i], prefix_N[peers], order,
+                order = np.argsort(list(peers), kind="stable")
+                yield SavedQuery(i, t_N[i], prefix_N[i], np.array(list(peers.values())), order,
                                  ref_A, np.array(cats), np.array(grades))
 
     def values(self, points, meta, readout, checkpoint, which):
@@ -126,21 +152,8 @@ class SavedReader:
         return values
 
 
-def _peer_rows(rows, try_N, t_N, i, which):
-    others = [j for j in rows if try_N[j] != try_N[i]]
-    if which == "comp":
-        return [j for j in others if t_N[j] == t_N[i]]
-    nearest = {}
-    for j in others:
-        distance = abs(t_N[j] - t_N[i])
-        previous = nearest.get(try_N[j])
-        if distance <= 128 and (previous is None or distance < abs(t_N[previous] - t_N[i])):
-            nearest[try_N[j]] = j
-    return list(nearest.values())
-
-
 def _summary(points, values, which):
-    """Let d be the change in sampled correctness rate and p the predicted credit. 'true change variance' averages
+    """Let d be the change in sampled correctness rate and p the predicted credit. 'mean squared true change' averages
     the product of changes from the first four and remaining continuations. If the halves independently estimate the
     same endpoint values without bias, this estimates mean squared true change, including any nonzero mean change.
     'raw size gain' is mean(2*d*p - p²), the reduction in squared error over predicting zero.
@@ -154,7 +167,7 @@ def _summary(points, values, which):
     draws_RP = bootstrap(probs_P)
     finite_N = np.all([np.isfinite(v_N) for v_N in values.values()], 0)
     out = {"points": int(len(points)), "valued by every method": int(finite_N.sum())}
-    for step, lab, a_S, b_S, bins in span_groups(points, finite_N, which):
+    for _, lab, a_S, b_S, bins in span_groups(points, finite_N, which):
         res = {}
         for kname, mask_S in bins:
             a_valid_S, b_valid_S = a_S[mask_S], b_S[mask_S]
@@ -165,17 +178,22 @@ def _summary(points, values, which):
             cell = {
                 "spans": int(mask_S.sum()),
                 "problems": int(len(set(prob_N[a_valid_S]))),
-                "true change variance": round(mp, 5),
+                "mean squared true change": round(mp, 5),
             }
             per = {}
             for nm, v_N in values.items():
                 rank, per[nm] = change_score(v_N, y_N, prob_N, a_valid_S, b_valid_S)
                 _, ranks_R = resampled_rank(per[nm], probs_P, draws_RP)
                 dp_S = v_N[b_valid_S] - v_N[a_valid_S]
+                nonzero_S = dy_S != 0
+                sign_S = np.where(dp_S[nonzero_S] == 0, .5,
+                                  np.sign(dp_S[nonzero_S]) == np.sign(dy_S[nonzero_S]))
                 cell[nm] = {
                     "rank": round(rank, 4),
                     "ci95": q95(ranks_R),
                     "raw size gain": round(float((2 * dy_S * dp_S - dp_S ** 2).mean()), 5),
+                    "sign agreement": round(float(sign_S.mean()), 4) if len(sign_S) else None,
+                    "sign agreement count": int(nonzero_S.sum()),
                     "change size / true change size":
                         round(float(np.sqrt((dp_S ** 2).mean() / mp)), 4) if mp > 0 else None,
                 }
@@ -218,7 +236,7 @@ def pair(a_values_npz, b_values_npz, out_json, key_a="on", key_b=None):
     draws_RP = bootstrap(probs_P)
     finite_N = np.isfinite(values_a_N) & np.isfinite(values_b_N)
     out = {"A": str(fa), "B": str(fb), "value A": key, "value B": key_b}
-    for step, lab, a_S, b_S, bins in span_groups(points, finite_N, "comp"):
+    for _, lab, a_S, b_S, bins in span_groups(points, finite_N, "comp"):
         res = {}
         for k, mask_S in bins:
             a_valid_S, b_valid_S = a_S[mask_S], b_S[mask_S]

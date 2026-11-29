@@ -9,8 +9,8 @@ Tests are in `tests/credit_studies/<folder>/`.
 
 | File | What it does |
 |---|---|
-| `band_table.py` | Compare reader ranks with outcome-and-length credit and variation across seeds and repeats. |
-| `yardstick.py` | Rank predicted changes in value against changes measured from sampled continuations. |
+| `band_table.py` | Compare reader ranks with outcome-and-length credit and variation across seeds and repeats. Output names identify the update, arms and groups. |
+| `yardstick.py` | Report problem and within-try ranks, with intervals from whole-problem resampling. |
 
 ## intermediate_target
 
@@ -18,7 +18,7 @@ Extract hidden states from later reasoning tokens and test forecasts of those st
 
 | File | What it does |
 |---|---|
-| `future_window_means.py` | Build a cache of mean hidden states over windows of 16 positions spaced 32 tokens apart. |
+| `future_window_means.py` | Save mean hidden states over 16 positions spaced 32 tokens apart, with their problem, try and endpoint identities. |
 
 ## policy_replay
 

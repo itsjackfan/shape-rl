@@ -63,6 +63,8 @@ def test_window_mean_follows_try_and_position_across_shards(tmp_path):
     assert saved.dtype == np.float16
     np.testing.assert_array_equal(saved, [[np.nan, np.nan], [8.5, 12000]])
     np.testing.assert_array_equal(np.load(output / 'states_4.npy'), [[28.5, 12000]])
+    identities = pd.read_parquet(output / 'rows_8.parquet')
+    assert list(identities.itertuples(index=False, name=None)) == [('p', 1, 768), ('p', 0, 768)]
 
     meta = pd.DataFrame(tries, columns=['prompt_id', 'g'])
     index = pd.DataFrame({'try': [0, 2], 't': 256})
@@ -74,3 +76,58 @@ def test_window_mean_follows_try_and_position_across_shards(tmp_path):
     assert build(source, plain, output) == (1, 0)
     assert (output / 'states_8.npy').stat().st_mtime_ns == unchanged.st_mtime_ns
     np.testing.assert_array_equal(np.load(output / 'states_4.npy'), [[28.5, 12000]])
+
+
+def test_future_label_rejects_a_try_in_another_shard(tmp_path):
+    import pytest
+
+    plain = tmp_path / 'cache_plain'
+    plain.mkdir()
+    meta = pd.DataFrame({'prompt_id': ['p'], 'g': [0]})
+    ordinary_meta = pd.DataFrame({'prompt_id': ['q'], 'g': [0]})
+    ordinary_meta.to_parquet(plain / 'meta_0.parquet')
+    pd.DataFrame({'try': [0], 't': [768]}).to_parquet(plain / 'index_0.parquet')
+    (plain / 'done_0').touch()
+    means = tmp_path / 'cache_plain_mean512_l32'
+    means.mkdir()
+    np.save(means / 'states_0.npy', np.array([[1., 2.]]))
+    with pytest.raises(ValueError, match='try identities'):
+        data._future_shard(plain, '0', meta, pd.DataFrame({'try': [0], 't': [256]}), 512)
+
+
+def test_future_label_checks_recorded_row_identity(tmp_path):
+    import pytest
+
+    plain = tmp_path / 'cache_plain'
+    plain.mkdir()
+    meta = pd.DataFrame({'prompt_id': ['p'], 'g': [0]})
+    meta.to_parquet(plain / 'meta_0.parquet')
+    pd.DataFrame({'try': [0], 't': [768]}).to_parquet(plain / 'index_0.parquet')
+    (plain / 'done_0').touch()
+    means = tmp_path / 'cache_plain_mean512_l32'
+    means.mkdir()
+    np.save(means / 'states_0.npy', np.array([[1., 2.]]))
+    for changed in ({'prompt_id': 'q'}, {'g': 1}, {'t': 1024}):
+        identity = dict(prompt_id='p', g=0, t=768)
+        identity.update(changed)
+        pd.DataFrame([identity]).to_parquet(means / 'rows_0.parquet')
+        with pytest.raises(ValueError, match='row identities'):
+            data._future_shard(plain, '0', meta, pd.DataFrame({'try': [0], 't': [256]}), 512)
+
+
+def test_future_label_rejects_invalid_local_try_indices(tmp_path):
+    import pytest
+
+    plain = tmp_path / 'cache_plain'
+    plain.mkdir()
+    meta = pd.DataFrame({'prompt_id': ['p'], 'g': [0]})
+    meta.to_parquet(plain / 'meta_0.parquet')
+    (plain / 'done_0').touch()
+    means = tmp_path / 'cache_plain_mean512_l32'
+    means.mkdir()
+    np.save(means / 'states_0.npy', np.array([[1., 2.]]))
+    for cue_try, ordinary_try in [(-1, 0), (0, -1), (1, 0), (0, 1)]:
+        pd.DataFrame({'try': [ordinary_try], 't': [768]}).to_parquet(plain / 'index_0.parquet')
+        index = pd.DataFrame({'try': [cue_try], 't': [256]})
+        with pytest.raises(ValueError, match='invalid local try index'):
+            data._future_shard(plain, '0', meta, index, 512)

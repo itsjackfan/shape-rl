@@ -3,7 +3,7 @@ Each reader uses an adapter on a short answer prompt and maps state similarities
 
 Usage: python -m credit_studies.band_table UPDATE [--arms NAME[=FOLDER] ...] [--groups LABEL=NAME+NAME ...]
 On the old set (development problems), each pre-answer band needs at least ten spans with shared finite endpoints.
-All pools the qualifying bands. Early keeps only the qualifying band ending over 1,024 tokens before the first answer.
+All includes every finite pre-answer span. Early needs ten spans ending over 1,024 tokens before the first answer.
 Group rows average ranks inside each problem before weighting by spans.
 Paired intervals resample problems while keeping the readers fixed. The JSON and text tables also report
 variation across seeds and repeats at the requested update.
@@ -11,6 +11,7 @@ variation across seeds and repeats at the requested update.
 N points, S spans.
 """
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -49,7 +50,7 @@ VALUES_FILE = "score_old.values.npz"
 
 
 def own_and_peer_grades(points, meta):
-    """Return each point's response grade and the mean grade of the other answered responses to the same problem."""
+    """Return each try's grade and the mean grade of its answered peers. Use zero when no peer answered."""
     grade_of = {(p, int(g)): float(y) for p, g, y in zip(meta.prompt_id, meta.g, meta.y1)}
     with_answer = meta[meta.cat >= 0]
     answered = with_answer.groupby('prompt_id').y1.agg(['sum', 'count'])
@@ -57,7 +58,8 @@ def own_and_peer_grades(points, meta):
     keys = list(zip(points.prompt_id.values, points.g.values.astype(int)))
     own_N = np.array([grade_of[key] for key in keys])
     answered_N = np.array([key in answered_keys for key in keys])
-    total_N, count_N = (answered[column].reindex(points.prompt_id.values).values for column in ('sum', 'count'))
+    by_point = answered.reindex(points.prompt_id.values, fill_value=0)
+    total_N, count_N = by_point['sum'].values, by_point['count'].values
     return own_N, (total_N - own_N * answered_N) / np.maximum(count_N - answered_N, 1)
 
 
@@ -188,13 +190,8 @@ def score_column(per, panel, draws, tags):
 def span_sets(points, finite):
     groups = metrics.span_groups(points, finite, "old")
     (_, span_label, starts, ends, bins), = groups
-    before = np.zeros(len(starts), dtype=bool)
-    early = before.copy()
-    for label, mask in bins:
-        if label.startswith("before"):
-            before |= mask
-        if label == metrics.BINS[2]:
-            early = mask
+    before = metrics.before_answer(points, finite, starts, ends)
+    early = dict(bins).get(metrics.BINS[2], np.zeros(len(starts), dtype=bool))
     return span_label, {subset: (starts[mask], ends[mask])
                         for subset, mask in zip(SETS, (before, early))}
 
@@ -213,7 +210,7 @@ def rank_columns(points, spans, values, outcomes=None, halves=None):
             reads[HALVES] = (first[b] - first[a], last[b] - last[a])
         for level, tries in zip(yardstick.LEVELS, (None, points.trace_id.values[a])):
             yield f"{subset} {level}", {
-                name: yardstick.per_problem(change, measured, points.prompt_id.values[a], tries)
+                name: metrics.per_problem(change, measured, points.prompt_id.values[a], tries)
                 for name, (change, measured) in reads.items()}
 
 
@@ -348,7 +345,7 @@ def build(update, arms=(), groups=None):
         "adapter off tag": off_tag, "missing": [f"{name}_u{update}" for name in tags if not tags[name]],
         "bootstrap": {"unit": "problem", "resamples": len(draws), "panel size": len(panel),
                       "seed": 0, "interval": "pointwise percentile 95%, readers held fixed"},
-        "length rule": "uses the try's final grade, mean grade of other answered tries, and span length",
+        "length rule": "uses the try's final grade, mean grade of other answered tries (zero if none), and span length",
         "continuation halves": ("First 4 against last 4 of the 8 continuations. Eligibility uses variation "
                                 "in the last 4. This agreement is not a ceiling for reader ranks."),
         "input check": "Passed. Every loaded file has the same adapter-off array and finite mask.",
@@ -377,6 +374,8 @@ def format_gap(gap):
         return "missing"
     if gap["mean"] is None:
         return "n/a (0)"
+    if gap["ci95"] is None:
+        return f"{gap['mean']:+.4f} [interval unavailable]"
     low, high = gap["ci95"]
     return f"{gap['mean']:+.4f} [{low:+.4f},{high:+.4f}]"
 
@@ -491,7 +490,11 @@ def main():
     if unknown:
         parser.error(f"group members are not arms: {sorted(unknown)}")
     report = build(args.update, args.arms, groups)
-    suffix = "_arms" if args.arms else ""
+    suffix = ""
+    if args.arms:
+        names = re.sub(r"[^a-zA-Z0-9_-]+", "-", "_".join([*args.arms, *args.groups]))[:100]
+        arguments = json.dumps([args.arms, args.groups]).encode()
+        suffix = f"_{names}_{hashlib.sha256(arguments).hexdigest()[:16]}"
     output = TABLES / f"band_table_{args.update}{suffix}"
     rendered = table(report)
     output.with_suffix(".json").write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")

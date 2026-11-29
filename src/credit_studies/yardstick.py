@@ -13,7 +13,7 @@ BASELINES lists comma-separated entry names and defaults to the first entry.
 Old-set spans connect points four scored positions apart within a try. Comp spans pair rows one or four positions
 apart in token order. These span 256 or 1,024 tokens on a complete grid. Missing grid points can make them longer.
 Each distance band needs at least ten spans with shared finite endpoints. OUT_JSON reports ranks, counts and paired
-differences by span group, including a cell pooling the eligible pre-answer bands.
+differences by span group, including a cell pooling all finite pre-answer endpoints.
 The reference ranks changes from the first half of the continuations against changes from the second half. An empty
 eligible set gives a null rank and interval. The 95% intervals resample whole problems.
 
@@ -24,33 +24,17 @@ import sys
 from pathlib import Path
 
 import numpy as np
-from scipy.stats import spearmanr
 
 from credit import metrics
+from credit.metrics import per_problem
 from credit.data import score_points
 
 LEVELS = ('problem rank', 'within-try rank')
 
 
-def per_problem(dp_S, dy_S, prob_S, try_S=None):
-    """Return each problem's rank and eligible span count, averaging response ranks when try_S is supplied.
-    Groups need at least three spans with varying measured changes. Constant predictions score zero.
-    """
-    per = {}
-    for p in np.unique(prob_S):
-        of_problem_S = prob_S == p
-        groups = [of_problem_S] if try_S is None else [of_problem_S & (try_S == t) for t in np.unique(try_S[of_problem_S])]
-        eligible = [g_S for g_S in groups if g_S.sum() >= 3 and np.ptp(dy_S[g_S]) > 0]
-        ranks = [(spearmanr(dp_S[g_S], dy_S[g_S])[0] if np.ptp(dp_S[g_S]) > 0 else 0., int(g_S.sum()))
-                 for g_S in eligible]
-        if ranks:
-            per[p] = (float(np.mean([rank for rank, _ in ranks])), sum(count for _, count in ranks))
-    return per
-
-
 def summary(per, probs_P, draws_RP):
     """Weight each problem's rank by its eligible span count. Resample the full problem panel for the 95% interval.
-    A draw with no eligible spans scores zero. If the original group has no eligible problem, return null for both
+    A draw with no eligible spans is omitted from the interval. If the original group has no eligible problem, return null for both
     the rank and its interval.
     """
     if not per:
@@ -104,7 +88,7 @@ def main():
     out = {'set': which, 'points': int(len(points)), 'continuations per point': int(grades_NC.shape[1]),
            'baselines': baselines}
     for _, label, a_S, b_S, bins in metrics.span_groups(points, finite_N, which):
-        before_S = np.any([mask_S for cell, mask_S in bins if cell.startswith('before')], 0)
+        before_S = metrics.before_answer(points, finite_N, a_S, b_S)
         for cell, mask_S in bins + [('before the answer, all distances', before_S)]:
             sa_S, sb_S = a_S[mask_S], b_S[mask_S]
             reads = {name: (v_N[sb_S] - v_N[sa_S], y_N[sb_S] - y_N[sa_S]) for name, v_N in values.items()}
@@ -128,7 +112,7 @@ def table(out, cells):
                       ' | '.join(f'minus {base}' for base in out['baselines']) + ' |', '|---' * (2 + len(out['baselines'])) + '|']
             for name in [key for key in block if ' minus ' not in key]:
                 gaps = [block.get(f'{name} minus {base}') for base in out['baselines']]
-                cells_ = ['' if gap is None else f"{gap['mean']:+.3f} ({gap['ci95'][0]:+.3f} to {gap['ci95'][1]:+.3f})"
+                cells_ = ['' if gap is None or gap['ci95'] is None else f"{gap['mean']:+.3f} ({gap['ci95'][0]:+.3f} to {gap['ci95'][1]:+.3f})"
                           for gap in gaps]
                 rank = 'unavailable' if block[name]['rank'] is None else f"{block[name]['rank']:.3f}"
                 lines.append(f'| {name} | {rank} | ' + ' | '.join(cells_) + ' |')

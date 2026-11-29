@@ -10,6 +10,7 @@ N state rows, J tries, L layers, D hidden width.
 """
 from dataclasses import dataclass
 import glob
+import json
 from pathlib import Path
 from typing import NamedTuple
 
@@ -78,17 +79,36 @@ class ReferenceTask(NamedTuple):
 
 def _future_shard(plain, shard, meta, index, horizon):
     """Match each prefix to its cached window mean at (prompt_id, g, t + horizon).
+    Check recorded label identities when available. Older means rely on the ordinary cache's row order.
     Use only rows marked valid in the returned mask."""
     if not (plain / f'done_{shard}').is_file():
         raise FileNotFoundError(f'incomplete ordinary cache shard {plain}/{shard}')
     keys = ['prompt_id', 'g']
     ordinary_meta = pd.read_parquet(plain / f'meta_{shard}.parquet', columns=keys)
     ordinary = pd.read_parquet(plain / f'index_{shard}.parquet')
+    for rows, count in ((index, len(meta)), (ordinary, len(ordinary_meta))):
+        if ((rows['try'] < 0) | (rows['try'] >= count)).any():
+            raise ValueError(f'{plain}/{shard}: invalid local try index')
     try_J = pd.MultiIndex.from_frame(ordinary_meta).get_indexer(pd.MultiIndex.from_frame(meta[keys]))
+    used_J = index['try'].unique()
+    if (try_J[used_J] < 0).any():
+        raise ValueError(f'{plain}/{shard}: cue and ordinary try identities do not match')
     wanted = pd.MultiIndex.from_arrays([try_J[index['try']], index.t + horizon])
     row_N = pd.MultiIndex.from_frame(ordinary[['try', 't']]).get_indexer(wanted)
     valid_N = row_N >= 0
-    saved_ND = np.load(plain.with_name('cache_plain_mean512_l32') / f'states_{shard}.npy', mmap_mode='r')
+    means = plain.with_name('cache_plain_mean512_l32')
+    manifest = means / 'config.json'
+    if manifest.exists() and Path(json.loads(manifest.read_text())['plain']).resolve() != plain.resolve():
+        raise ValueError(f'{means}: window means name a different ordinary cache')
+    identities = means / f'rows_{shard}.parquet'
+    if identities.exists():
+        rows = ordinary_meta.iloc[ordinary['try']].reset_index(drop=True).assign(t=ordinary.t.to_numpy())
+        recorded = pd.read_parquet(identities)
+        if not pd.MultiIndex.from_frame(rows).equals(pd.MultiIndex.from_frame(recorded)):
+            raise ValueError(f'{means}/{shard}: window-mean row identities do not match the ordinary cache')
+    saved_ND = np.load(means / f'states_{shard}.npy', mmap_mode='r')
+    if len(saved_ND) != len(ordinary):
+        raise ValueError(f'{means}/{shard}: window-mean row count does not match the ordinary cache')
     states_ND = np.empty((len(index), saved_ND.shape[-1]), dtype=saved_ND.dtype)
     states_ND[valid_N] = saved_ND[row_N[valid_N]]
     return valid_N, states_ND

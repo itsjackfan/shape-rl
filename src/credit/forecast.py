@@ -7,7 +7,33 @@ import math
 import numpy as np
 import torch
 
-from .estimator import Readout, STEP, peer_scores
+from .estimator import Readout, STEP, peer_cosines, peer_scores
+
+
+def reference_bank(query, answered):
+    """An eligible bank contains at least two answered tries with end states, excluding the query."""
+    peers = [j for j in answered if j != query]
+    return peers if len(peers) >= 2 else []
+
+
+def prefix_peers(bank, interiors, t, tolerance=0):
+    """Select one interior state per reference try. Break equal-distance ties in saved order."""
+    peers = {}
+    for j, positions in interiors.items():
+        if j not in bank or not positions:
+            continue
+        if t in positions:
+            peers[j] = positions[t]
+        elif tolerance:
+            nearest = min(positions, key=lambda position: abs(position - t))
+            if abs(nearest - t) <= tolerance:
+                peers[j] = positions[nearest]
+    return peers
+
+
+def _cosines(point_D, bank_AD):
+    point, bank = (torch.as_tensor(a, dtype=torch.float32) for a in (point_D, bank_AD))
+    return peer_cosines(point, bank).numpy()
 
 
 class Forecast:
@@ -41,7 +67,7 @@ class Forecast:
         refs_AD = (refs_AD - self._amu) / self._asd
         x_D = point_D - peers_ND.mean(0)
         bank_AD = refs_AD - refs_AD.mean(0)
-        cosine_A = (bank_AD @ x_D) / (np.linalg.norm(bank_AD, axis=1) * np.linalg.norm(x_D) + 1e-9)
+        cosine_A = _cosines(x_D, bank_AD)
         scores_C = np.array([cosine_A[mask_A].mean() for mask_A in membership_CA])
         counts_C = membership_CA.sum(1).astype(float)
         q = self._params
@@ -61,7 +87,5 @@ class Forecast:
         handle = self._handle
         x_D = point_D - np.asarray(handle["point_centre"])
         bank_AD = refs_AD - np.asarray(handle["reference_centre"])
-        unit_D = x_D / np.maximum(np.linalg.norm(x_D), 1e-12)
-        unit_AD = bank_AD / np.maximum(np.linalg.norm(bank_AD, axis=1, keepdims=True), 1e-12)
-        cosine_A = unit_AD @ unit_D
+        cosine_A = _cosines(x_D, bank_AD)
         return np.asarray(handle["unseen"]), 1 - max(cosine_A[mask_A].mean() for mask_A in membership_CA)

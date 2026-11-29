@@ -24,7 +24,7 @@ import torch.distributed as dist
 
 from . import check_reader_args, kernels
 from .data import load_tries, plant_marks, pool, sample_problems, training_subset
-from .estimator import BINS, Pass, Readout
+from .estimator import BINS, OBJECTIVE_KEYS, Pass, Readout
 
 
 class TrainingStep:
@@ -92,6 +92,8 @@ class _Order:
     def __init__(self, data, args, world):
         self.args, self.world = args, world
         self.train, self.fit = training_subset(data.problems, args.fit_problems, args.train_fraction)
+        if len(self.train) < world:
+            raise ValueError(f'{len(self.train)} training problems cannot fill {world} distinct processes')
         val = sorted(p for p, problem in data.problems.items() if problem.split != 'train')
         self.checking = sample_problems(val, args.eval_problems, 1234)
         self.norm = float(np.mean([p.loss_points for p in data.problems.values() if p.split == 'train']))
@@ -104,7 +106,11 @@ class _Order:
         rng = np.random.default_rng(self.args.seed * 1000 + pass_index)
         ordered = sorted(rng.permutation(self.train).tolist(), key=lambda p: self.sizes[p])
         groups = [ordered[j:j + self.world] for j in range(0, len(ordered), self.world)]
-        return [groups[k] for k in rng.permutation(len(groups))]
+        permutation = rng.permutation(len(groups))
+        if len(groups[-1]) < self.world:
+            remaining = ordered[:-len(groups[-1])]
+            groups[-1].extend(rng.choice(remaining, self.world - len(groups[-1]), replace=False).tolist())
+        return [groups[k] for k in permutation]
 
     def problem(self, update, rank):
         pass_index, k = divmod(update, self.per_pass)
@@ -112,7 +118,7 @@ class _Order:
             self._batches = self._pass_batches(pass_index)
             self._pass_index = pass_index
         group = self._batches[k]
-        return group[rank % len(group)]
+        return group[rank]
 
 
 class _Checkpoint:
@@ -141,7 +147,7 @@ class _Checkpoint:
         self.state = checkpoint['state']
 
     def _check_arguments(self, saved):
-        check_reader_args(saved)
+        check_reader_args(saved, training=True)
         names = ['refs', 'rank', 'lr', 'readout_lr', 'passes', 'max_updates', 'spr_beta',
                  'spr_k', 'spr_boundary', 'seed', 'plant', 'plant_acc', 'eval_problems',
                  'fit_problems', 'cache', 'readout0', 'eval_every', 'decay_from', 'decay_factor',
@@ -199,7 +205,7 @@ class _Checkpoint:
 def _paired_summary(records, off, marks, data):
     """Report point-weighted answer losses and the paired on-minus-off difference. For each of 1,000 bootstrap
     draws, sample whole problems with replacement and divide the sum of selected differences by their point count
-    (zero if empty). ci95 is the middle 95% of those means. The point arrays give the problem code, cache row,
+    after omitting draws with no selected points. ci95 is the middle 95% of those means. The point arrays give the problem code, cache row,
     distance bin and paired losses. Count tokens to the recorded first written answer. If that position is missing,
     count to T1, the retained prefix endpoint."""
     prob = np.array([x[0] for x in records])
@@ -214,7 +220,9 @@ def _paired_summary(records, off, marks, data):
         delta = (lon - loff)[selected]
         sums = np.bincount(inverse[selected], weights=delta, minlength=len(unique))
         counts = np.bincount(inverse[selected], minlength=len(unique)).astype(float)
-        means = sums[bootstrap].sum(1) / np.maximum(counts[bootstrap].sum(1), 1)
+        sampled_counts = counts[bootstrap].sum(1)
+        valid = sampled_counts > 0
+        means = sums[bootstrap].sum(1)[valid] / sampled_counts[valid]
         return {'on': round(float(lon[selected].mean()), 4), 'off': round(float(loff[selected].mean()), 4),
                 'on minus off': round(float(delta.mean()), 4),
                 'ci95': [round(float(np.percentile(means, q)), 4) for q in (2.5, 97.5)],
@@ -287,7 +295,7 @@ def _evaluate(ps, ro, ro0, order, checkpoint, encoder, marks, data, rank, world,
     return result
 
 
-def _record(result, gm, update, started, dev, world):
+def _record(result, gm, update, started, dev, world, norm):
     lon = np.array([x[2] for x in result.records])
     sum_keys = ('future_n', 'future_on') if 'future_on' in result.sums else ('future_n',)
     # The collective can choose its summation order by message length and element position.
@@ -313,6 +321,17 @@ def _record(result, gm, update, started, dev, world):
         record['adapter_grad_norm'] = result.sums['adapter_grad_norm']
     if result.mismatch_totals is not None:
         record['mismatch_totals'] = values[-5:].tolist()
+    objective = result.objective_totals
+    if world > 1:
+        dist.all_reduce(objective)
+    totals = dict(zip(OBJECTIVE_KEYS, objective.tolist()))
+    total = totals['objective_total']
+    per_point = total / record['points']
+    record['objective'] = {'total_per_point': per_point, 'per_scored_point': per_point,
+                           'differentiated': total / (norm * world)}
+    for term in ('hard_answer', 'self_prediction', 'later_state'):
+        count = int(totals[term + '_rows'])
+        record['objective'][term] = {'mean': totals[term + '_sum'] / count if count else None, 'rows': count}
     return record
 
 
@@ -374,7 +393,7 @@ def run(args, encoder=None, data=None, tries=None, readout_state=None):
         if cuda:
             torch.cuda.synchronize()
         state['update'] = update + 1
-        record = _record(result, gm, update + 1, started, dev, world)
+        record = _record(result, gm, update + 1, started, dev, world, order.norm)
         if match or peer_match:
             totals = np.add(state.get('mismatch_window', 0.), record.pop('mismatch_totals'))
             state['mismatch_window'] = totals.tolist()
@@ -440,5 +459,5 @@ def parse_args(argv=None):
 
 if __name__ == '__main__':
     args = parse_args()
-    check_reader_args(vars(args))
+    check_reader_args(vars(args), training=True)
     run(args)

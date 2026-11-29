@@ -107,6 +107,8 @@ class Encoder:
         return [p for adapter in self._adapters for p in adapter.cue]
 
     def _set_mode(self, mode):
+        if mode not in ('cue', 'off'):
+            raise ValueError(f"unknown adapter mode {mode!r}, expected 'cue' or 'off'")
         for adapter in self._adapters:
             adapter.select(mode)
 

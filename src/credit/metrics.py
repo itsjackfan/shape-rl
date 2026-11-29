@@ -34,27 +34,51 @@ def spans(pts, step=4):
     return np.array(a_S, int), np.array(b_S, int)
 
 
-def change_score(pred_N, y_N, prob_N, a_S, b_S):
-    """Compare end-minus-start changes in predictions and sampled correctness rates. Within each problem, rank
-    both sets of changes (ties get their average rank) and compute their Spearman correlation. A problem needs
-    at least three spans and variation in both sets of changes. Weight its correlation by its eligible span count.
-    Return the weighted rank and each eligible problem's (correlation, span count). An empty panel scores zero."""
-    dp_S, dy_S, prob_S = pred_N[b_S] - pred_N[a_S], y_N[b_S] - y_N[a_S], prob_N[a_S]
+def per_problem(dp_S, dy_S, prob_S, try_S=None):
+    """Return each problem's rank and eligible span count, averaging response ranks when try_S is supplied.
+    Groups need at least three spans with varying measured changes. Constant predictions score zero.
+    """
     per = {}
     for p in np.unique(prob_S):
-        mask_S = prob_S == p
-        if mask_S.sum() >= 3 and np.ptp(dy_S[mask_S]) > 0 and np.ptp(dp_S[mask_S]) > 0:
-            per[p] = (spearmanr(dp_S[mask_S], dy_S[mask_S])[0], int(mask_S.sum()))
+        of_problem_S = prob_S == p
+        groups = [of_problem_S]
+        if try_S is not None:
+            groups = [of_problem_S & (try_S == t) for t in np.unique(try_S[of_problem_S])]
+        ranks = []
+        for mask_S in groups:
+            count = int(mask_S.sum())
+            if count < 3 or np.ptp(dy_S[mask_S]) == 0:
+                continue
+            rank = spearmanr(dp_S[mask_S], dy_S[mask_S])[0] if np.ptp(dp_S[mask_S]) > 0 else 0.
+            ranks.append((rank, count))
+        if ranks:
+            per[p] = (float(np.mean([rank for rank, _ in ranks])), sum(count for _, count in ranks))
+    return per
+
+
+def change_score(pred_N, y_N, prob_N, a_S, b_S):
+    """Rank end-minus-start changes within each problem and weight its rank by its eligible span count.
+    Require three spans with varying measured changes. A constant prediction scores zero.
+    Return the weighted rank and each eligible problem's (correlation, span count). An empty panel scores zero.
+    """
+    per = per_problem(pred_N[b_S] - pred_N[a_S], y_N[b_S] - y_N[a_S], prob_N[a_S])
     rho = sum(r * n for r, n in per.values()) / max(1, sum(n for _, n in per.values()))
     return float(rho), per
 
 
+def before_answer(points, finite_N, a_S, b_S):
+    """Select finite endpoints whose stretch ends at or before its try's first answer, across all distances."""
+    return finite_N[a_S] & finite_N[b_S] & (points.t.values[b_S] <= points["first"].values[a_S])
+
+
 def resampled_rank(per, probs_P, draws_RP):
-    """Weight each rank by its span count in the full panel and in each whole-problem draw."""
+    """Weight ranks by span count. A whole-problem draw without eligible spans is undefined."""
     rho_P, count_P = np.array([per.get(p, (0., 0)) for p in probs_P]).reshape(-1, 2).T
     weighted_P = rho_P * count_P
     observed = weighted_P.sum() / max(count_P.sum(), 1)
-    draws_R = weighted_P[draws_RP].sum(1) / np.maximum(count_P[draws_RP].sum(1), 1)
+    count_R = count_P[draws_RP].sum(1)
+    draws_R = np.full(len(draws_RP), np.nan)
+    np.divide(weighted_P[draws_RP].sum(1), count_R, out=draws_R, where=count_R > 0)
     return float(observed), draws_R
 
 
@@ -103,6 +127,11 @@ def comparison(per_a, per_b, probs_P, draws_RP, empty):
 
 
 def q95(samples_R):
+    """Return the middle 95 percent of defined bootstrap draws, or None if no draw is defined."""
+    samples_R = np.asarray(samples_R)
+    samples_R = samples_R[np.isfinite(samples_R)]
+    if not len(samples_R):
+        return None
     return [
         round(float(np.percentile(samples_R, 2.5)), 4),
         round(float(np.percentile(samples_R, 97.5)), 4),

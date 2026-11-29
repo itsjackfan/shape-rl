@@ -12,7 +12,7 @@ import torch
 
 from shape_rl.rewards import answer_matches
 from .estimator import STEP
-from .forecast import Forecast
+from .forecast import Forecast, prefix_peers, reference_bank
 
 
 def _normalized(answer):
@@ -63,18 +63,19 @@ def peer_values(points, references, answers, grades, query, stats, params_Q, unm
     on the same-position peers and the end states on the reference bank. Return {response token count: value}
     for eligible positions. Each answer probability weights its category's mean grade, with unmatched as the
     prior grade for the probability assigned to answers outside the bank."""
-    peers = [j for j, ref in enumerate(references) if j != query and ref is not None]
-    if len(peers) < 2:
+    peers = reference_bank(query, (j for j, ref in enumerate(references) if ref is not None))
+    if not peers:
         return {}
     cats_A = np.asarray(categories([answers[j] for j in peers]))
     grades_A = np.asarray([grades[j] for j in peers])
     refs_AD = np.stack([references[j] for j in peers])
     forecast = Forecast(stats, params_Q, unmatched, handle)
     values = {}
+    interiors = dict(enumerate(points))
     for t, point_D in points[query].items():
-        same = [points[j][t] for j in peers if t in points[j]]
+        same = prefix_peers(peers, interiors, t)
         if same:
-            values[t] = forecast(point_D, np.stack(same), refs_AD, cats_A, grades_A, t)
+            values[t] = forecast(point_D, np.stack(list(same.values())), refs_AD, cats_A, grades_A, t)
     return values
 
 

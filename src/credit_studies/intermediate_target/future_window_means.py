@@ -5,6 +5,7 @@ SOURCE supplies stride-32 states. PLAIN gives the order and endpoint t of each o
 and try, average the states at t - 480, t - 448, ..., t from --layer. Thus a window ending at t = prefix + 512
 starts 32 tokens after the prefix. Each states_SHARD.npy holds float16 rows in PLAIN order, with NaN for a window
 missing any of its 16 depths. Repeated contributions at the same depth are an error.
+Each rows_SHARD.parquet records the problem, try, and endpoint for those rows.
 
 Usage: python -m credit_studies.intermediate_target.future_window_means SOURCE PLAIN OUTPUT [OPTIONS]
 
@@ -116,7 +117,10 @@ def build_means(source: Path, plain: Path, output: Path, layer=32, batch_size=10
 
     _accumulate(source, source_shards, wanted, sums, seen, starts, layer_index, batch_size)
     missing = 0
-    for shard, sums_ND, seen_N in zip(shards, sums, seen):
+    for shard, frame, sums_ND, seen_N in zip(shards, rows, sums, seen):
+        identities = output / f'rows_{shard}.parquet.tmp'
+        frame.to_parquet(identities, index=False)
+        identities.replace(output / f'rows_{shard}.parquet')
         shard_missing = _publish(output, shard, sums_ND, seen_N, batch_size)
         missing += shard_missing
         (output / f'sums_{shard}.npy.tmp').unlink()

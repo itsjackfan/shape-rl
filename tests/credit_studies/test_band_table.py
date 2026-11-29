@@ -3,6 +3,7 @@ Paired comparisons use only spans shared by the forecasts, each connecting two s
 
 Usage: python tests/credit_studies/test_band_table.py
 """
+import sys
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -24,6 +25,36 @@ class BandTableTest(unittest.TestCase):
         path = folder / "score_old.values.npz"
         np.savez(path, keys=points.trace_id.to_numpy(), t=points.t.to_numpy(), on=on, off=off)
         return path
+
+    def test_all_distances_includes_sparse_bands(self):
+        points = pd.DataFrame(dict(trace_id="x", t=np.arange(16) * 100, first=1500, T1=1500))
+        finite = np.ones(len(points), dtype=bool)
+        finite[5] = False
+        _, spans = band.span_sets(points, finite)
+        starts, ends = spans["All"]
+        expected = [i for i in range(12) if i != 5 and i + 4 != 5]
+        np.testing.assert_array_equal(starts, expected)
+        np.testing.assert_array_equal(ends, np.array(expected) + 4)
+        self.assertEqual(len(spans["Early"][0]), 0)
+
+    def test_table_arguments_select_distinct_output_files(self):
+        variants = [[], ["--arms", "a"], ["--arms", "a=a_u500", "b"],
+                    ["--arms", "a", "b", "--groups", "pair=a+b"],
+                    ["--arms", "a", "b", "--groups", "pair=b+a"]]
+        with patch.object(band, "TABLES", self.folder), patch.object(band, "build", return_value={}), \
+                patch.object(band, "table", return_value="report"):
+            for args in variants:
+                with patch.object(sys, "argv", ["band_table", "500", *args]):
+                    band.main()
+        for suffix in ("json", "txt"):
+            self.assertEqual(len(list(self.folder.glob(f"band_table_500*.{suffix}"))), len(variants))
+
+    def test_no_answered_peer_has_one_baseline_grade(self):
+        points = pd.DataFrame(dict(prompt_id=["sole", "none"], g=[0, 0]))
+        meta = points.assign(y1=[1, 0], cat=[0, -1])
+        own, peers = band.own_and_peer_grades(points, meta)
+        np.testing.assert_array_equal(own, [1, 0])
+        np.testing.assert_array_equal(peers, [0, 0])
 
     def test_missing_launch_is_reported_and_excluded_from_mean(self):
         # Fourteen scored positions give ten spans from position i to i + 4, all far enough before the answer.
