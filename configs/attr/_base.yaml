@@ -1,0 +1,12 @@
+# Shared by every removal-set scheme (Hydra defaults).
+defaults:
+  - units: tokens  # unit of removal: tokens (blocks of units.size), lines, paragraphs (blank-line separated), ent_split, attn_split
+data: ???              # rollout dataset dir <exp>/<ablation> under output_root (rollout/s*.prompts.parquet)
+variant: null          # sweep member: outputs go to <ablation>/<variant>/ (one log line covers the sweep)
+mixed_only: true       # prompts with 0 < pass rate < 1
+max_correct: 1         # first finished correct / incorrect traces per prompt (rollout.select_traces)
+max_incorrect: 0
+cue: "\n\nSo the final answer is \\boxed{"  # null = the trace's own text up to its final \boxed{
+generate: {n: 0, temperature: 1.0, max_tokens: 32}  # n > 0: also the generative probe (vLLM), p_correct over n sampled answers
+batch_tokens: 65536    # padded tokens per forward pass
+chunk_traces: 4        # traces per resumable output chunk

@@ -1,0 +1,10 @@
+# Belief lens over a stage-A rollout dataset (shape_rl.belief): b_t = log p(gold | prefix + cue) at anchors, with the hidden
+# state, entropy and attention statistics at the same position. Stage A only: `launch.py rollout ... rollout.max_correct=0 rollout.max_incorrect=0`.
+defaults:
+  - base
+  - model: qwen3.5-4b
+  - belief: default
+  - _self_
+
+shard: 0  # this job's traces: traces[shard::num_shards]
+num_shards: 1

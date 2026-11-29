@@ -1,0 +1,9 @@
+defaults: [_head, _self_]
+# C3: k-means on z from the best contrastive loss (set loss: after C0-C2 val results), cluster-mean value as the estimator.
+kind: kmeans
+loss: pairs
+delta: 0.25
+buckets: 4
+per_prompt: 16
+clusters: 64
+kmeans_iters: 50

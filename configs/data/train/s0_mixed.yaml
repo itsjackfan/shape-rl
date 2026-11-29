@@ -1,0 +1,5 @@
+# @package data.train.s0_mixed
+# GSM8K + MATH train prompts the model sometimes solves (0 < pass rate < 1 over 8 samples in ssl-1/s0-data).
+_target_: shape_rl.data.rollout_prompts
+data: ssl-1/s0-data
+output_root: ${output_root}

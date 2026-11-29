@@ -1,0 +1,5 @@
+# @package data.eval.mmlu_cot
+# MMLU, zero-shot chain of thought (validation split, 1,531 questions); answer letter by the flexible extractor.
+task: mmlu_flan_cot_zeroshot
+suite: reasoning
+metric: "exact_match,flexible-extract"

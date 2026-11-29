@@ -1,0 +1,7 @@
+# GRPO on the first answer (Kaden's task-4 plain arm): first complete \boxed graded, no loss after it, truncated tries still graded.
+defaults: [grpo, _self_]
+mask_after_first_box: true
+rewards:
+  correctness: {_target_: shape_rl.rewards.FirstBoxCorrectness, model_path: "${model.path}"}
+trl:
+  mask_truncated_completions: false

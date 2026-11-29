@@ -1,0 +1,14 @@
+# Counterfactual token attribution over a stage-A rollout dataset (shape_rl.attr): gold-answer log-prob after a cue, with
+# windows of response tokens deleted. Stage A only: `launch.py rollout ... rollout.max_correct=0 rollout.max_incorrect=0`.
+defaults:
+  - base
+  - model: qwen3.5-4b
+  - attr: loo
+  - rollout: default  # vLLM engine settings (generative probe)
+  - _self_
+
+shard: 0  # this job's traces: traces[shard::num_shards]
+num_shards: 1
+rollout:
+  max_prompt_len: 1100  # vLLM max_model_len = this + model.max_new_tokens + 1: room for the cue and generate.max_tokens
+  gpu_memory_utilization: 0.5  # the HF model of the teacher-forced probe shares the GPU

@@ -1,0 +1,2 @@
+batch_tokens: 65536  # padded tokens per forward pass
+follow: false  # true: keep encoding new rollout chunks until rollout/STOP exists (cut at a deadline), then write the index

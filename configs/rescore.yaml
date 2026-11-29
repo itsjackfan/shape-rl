@@ -1,0 +1,11 @@
+# Re-scores the teacher-forced probe of a belief / attr run (shape_rl.rescore); the model and traces come from that run's config.
+defaults:
+  - base
+  - _self_
+
+rescore:
+  data: ???             # source run <exp>/<ablation> under output_root
+  batch_tokens: 65536   # padded tokens per forward pass
+
+shard: 0  # this job's chunks: crc32(chunk name) % num_shards == shard
+num_shards: 1

@@ -1,0 +1,5 @@
+defaults: [_head, _self_]
+# C2: counterfactual pairs (anchor h(s_t, a_t); positives |dQ| <= delta, hard negatives |dQ| > delta); linear readout on z.
+kind: contrastive
+loss: pairs
+delta: 0.25

@@ -1,0 +1,4 @@
+defaults: [_head, _self_]
+# C0: label-free trajectory InfoNCE (positive = next on-trace state of the same trace, negatives = other prompts); linear readout on z.
+kind: contrastive
+loss: trajectory

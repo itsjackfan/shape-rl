@@ -1,0 +1,21 @@
+# Per-token entropy and log-prob of the response tokens of a stage-A rollout dataset (shape_rl.entropy).
+defaults:
+  - base
+  - model: qwen3.5-4b
+  - _self_
+
+entropy:
+  data: ???              # rollout dataset dir <exp>/<ablation> under output_root (rollout/s*.prompts.parquet)
+  variant: null          # sweep member: outputs go to <ablation>/<variant>/ (one log line covers the sweep)
+  mixed_only: true       # prompts with 0 < pass rate < 1
+  max_correct: 1         # first finished correct / incorrect traces per prompt (rollout.select_traces); the attr runs use 1 / 0
+  max_incorrect: 1
+  attention: false       # true: eager attention, per-token received attention per full-attention layer (needs smaller batch_tokens)
+  heads: false           # true: per-head received attention of every token incl. the prompt (hidden.head_scores), eager attention
+  states: false          # true: last-layer state + query attention stats after every response token, eager attention
+  state_sep: null        # paragraphs | lines | a separator: keep the states only at the last token of each unit (attr.text_units)
+  batch_tokens: 32768    # padded tokens per forward pass
+  chunk_traces: 64       # traces per resumable output chunk
+
+shard: 0  # this job's traces: traces[shard::num_shards]
+num_shards: 1
