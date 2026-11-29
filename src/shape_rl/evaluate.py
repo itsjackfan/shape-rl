@@ -12,7 +12,6 @@ import lm_eval
 from lm_eval.tasks import TaskManager
 
 from shape_rl import data, paths
-from shape_rl.trainer import last_complete_checkpoint
 from shape_rl.tracking import WandbLogger, eval_metrics
 
 
@@ -33,7 +32,7 @@ def policy_path(cfg, run):
             raise ValueError("ckpt must belong to the requested policy run")
         return checkpoint
     base = Path(cfg.model.path).expanduser().resolve()
-    if base.is_dir() and (base.name.startswith("checkpoint-") or (base / "shape_state.pt").exists()
+    if base.is_dir() and (base.name.startswith("checkpoint-") or (base / paths.STATE_FILE).exists()
                           or (base / "trainer_state.json").exists() or (base / "flops.json").exists()):
         raise ValueError("local policy checkpoint supplied as model.path; use ckpt= in its run")
     return cfg.model.path
@@ -53,7 +52,7 @@ def ckpt_progress(cfg) -> dict:
 
 def prune_checkpoints(run):
     """Delete checkpoints with saved evaluation results, keeping the newest complete checkpoint for resumption."""
-    keep = last_complete_checkpoint(run)
+    keep = paths.last_complete_checkpoint(run)
     for d in run.glob("checkpoint-*"):
         if str(d) != keep and (run / "eval" / d.name / "results.json").exists():
             shutil.rmtree(d)
@@ -105,18 +104,17 @@ def run(cfg):
     run_dir = paths.run_dir(cfg)
     directory = eval_dir(cfg)
     pretrained = policy_path(cfg, run_dir)
-    pilot = data.is_pilot(cfg)
-    if pilot and cfg.eval.get("first_box_draws") != 4:
+    reader = data.pilot_reader(cfg)
+    if reader and cfg.eval.get("first_box_draws") != 4:
         raise ValueError("pilot evaluation requires four first-box draws")
-    reader = data.pilot_reader(cfg) if pilot else None
     identity = None
     if cfg.ckpt or reader:
         identity = data.policy_reader_identity(cfg, reader, run_dir / "config.yaml", checkpoint=cfg.ckpt)
-    if reader and cfg.ckpt and not all((pretrained / f).is_file() for f in ("shape_state.pt", "flops.json")):
+    if reader and cfg.ckpt and not all((pretrained / f).is_file() for f in (paths.STATE_FILE, "flops.json")):
         raise ValueError("pilot policy checkpoint is incomplete")
     rows = data.pilot_datasets(cfg, reader)[1] if reader else None
     out = paths.job_dir(directory)
-    if pilot:
+    if reader:
         (out / "reader_identity.json").write_text(json.dumps(identity, indent=2))
         metrics = results = first_box_eval(cfg, pretrained, out, rows)
     else:

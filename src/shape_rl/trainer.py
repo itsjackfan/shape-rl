@@ -17,9 +17,9 @@ from trl import GRPOTrainer
 
 from shape_rl.diagnostics import LayerStats, OptimStats, adv_profile
 from shape_rl.flops import FlopModel
+from shape_rl.paths import STATE_FILE
 from shape_rl.rewards import FirstBoxCorrectness
 
-STATE_FILE = "shape_state.pt"  # Written last to mark a complete checkpoint.
 PROMPT_KEYS = ("prompt_ids", "prompt_mask")
 TOKEN_KEYS = ("prompt_ids", "completion_ids")
 
@@ -66,23 +66,17 @@ def sequence_weight_metrics(rows_N2):
     }
 
 
-def last_complete_checkpoint(out) -> str | None:
-    """Return the highest-step checkpoint with its final state file, or None. A partially written checkpoint is
-    ineligible."""
-    done = [d for d in Path(out).glob(f"{PREFIX_CHECKPOINT_DIR}-*") if (d / STATE_FILE).exists()]
-    return str(max(done, key=lambda d: int(d.name.split("-")[-1]))) if done else None
-
-
 class FlopBudget(TrainerCallback):
     """Request a save when the FLOP count crosses a checkpoint interval. Request both save and stop at the budget."""
 
     def __init__(self, trainer, max_flops=None, save_every_flops=None):
         self.t, self.max, self.every = trainer, max_flops, save_every_flops
+        self.saved_mark = 0
 
     def on_step_end(self, args, state, control, **kwargs):
         done = self.t.flops_total
-        if self.every and done // self.every > self.t.flops_saved_mark:
-            self.t.flops_saved_mark = done // self.every
+        if self.every and done // self.every > self.saved_mark:
+            self.saved_mark = done // self.every
             control.should_save = True
         if self.max and done >= self.max:
             control.should_training_stop = control.should_save = True
@@ -150,7 +144,7 @@ class ShapeTrainer(GRPOTrainer):
             estimator.gather = self.accelerator.gather
         self.first_box = next((r for r in self.reward_funcs if isinstance(r, FirstBoxCorrectness)), None)
         self.flop_model = FlopModel(self.accelerator.unwrap_model(self.model).config._name_or_path)
-        self.flops_total, self.flops_saved_mark, self._flops_local = 0.0, 0, 0.0
+        self.flops_total, self._flops_local = 0.0, 0.0
         self._update_weight_rows = []
         self._scoring, self._n_scoring = False, 0
 
@@ -162,7 +156,8 @@ class ShapeTrainer(GRPOTrainer):
                 raise ValueError("sampled comparison requires one generation batch per update and a fixed update count")
             self._backward_seconds = 0.
 
-        self.add_callback(FlopBudget(self, budget.get("max_flops"), budget.get("save_every_flops")))
+        self.flop_budget = FlopBudget(self, budget.get("max_flops"), budget.get("save_every_flops"))
+        self.add_callback(self.flop_budget)
         self.diag = dict(diag or {})
         if self.diag.get("reader_smoke"):
             self.diag["optim_every"] = 1
@@ -184,14 +179,12 @@ class ShapeTrainer(GRPOTrainer):
         self, model, input_ids, attention_mask, logits_to_keep,
         batch_size=None, **kw
     ):
+        handles = []
         if self._scoring:
             self._n_scoring += 1
-        if not (self._scoring and model is self.model and self._repr_pending):
-            return super()._get_per_token_logps_and_entropies(
-                model, input_ids, attention_mask, logits_to_keep, batch_size, **kw
-            )
-        handles = self._layer_stats.attach(attention_mask, input_ids.shape[1] - logits_to_keep)
-        self._repr_pending, self._repr_collect = False, True
+            if model is self.model and self._repr_pending:
+                handles = self._layer_stats.attach(attention_mask, input_ids.shape[1] - logits_to_keep)
+                self._repr_pending, self._repr_collect = False, True
         try:
             return super()._get_per_token_logps_and_entropies(
                 model, input_ids, attention_mask, logits_to_keep, batch_size, **kw
@@ -509,7 +502,7 @@ class ShapeTrainer(GRPOTrainer):
         super()._save_checkpoint(model, trial)
         if self.args.should_save:
             d = os.path.join(self._get_output_dir(trial=trial), f"{PREFIX_CHECKPOINT_DIR}-{self.state.global_step}")
-            state = {"flops_total": self.flops_total, "flops_saved_mark": self.flops_saved_mark,
+            state = {"flops_total": self.flops_total, "flops_saved_mark": self.flop_budget.saved_mark,
                      "estimator": None if self.estimator is None else {}}
             with open(os.path.join(d, "flops.json"), "w") as f:
                 json.dump({"flops": self.flops_total, "num_tokens": self.state.num_input_tokens_seen,
@@ -521,4 +514,4 @@ class ShapeTrainer(GRPOTrainer):
         super()._load_optimizer_and_scheduler(checkpoint)
         if checkpoint is not None:
             state = torch.load(os.path.join(checkpoint, STATE_FILE), map_location="cpu", weights_only=False)
-            self.flops_total, self.flops_saved_mark = state["flops_total"], state["flops_saved_mark"]
+            self.flops_total, self.flop_budget.saved_mark = state["flops_total"], state["flops_saved_mark"]

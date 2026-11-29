@@ -14,7 +14,7 @@ from trl import GRPOConfig
 from shape_rl import data, paths
 from shape_rl.advantage import ConservedStep
 from shape_rl.tracking import WandbLogger
-from shape_rl.trainer import ShapeTrainer, last_complete_checkpoint
+from shape_rl.trainer import ShapeTrainer
 
 
 def grpo_kwargs(cfg) -> dict:
@@ -23,13 +23,7 @@ def grpo_kwargs(cfg) -> dict:
     return {**c(cfg.model.get("trl")), **c(cfg.train), **c(cfg.objective.trl)}
 
 
-def train_dataset(cfg, reader=None):
-    """Filter by chat-formatted prompt length and, when configured, exclude prompts used to train the answer
-    predictor."""
-    reader = reader or data.pilot_reader(cfg)
-    if reader:
-        train, _ = data.pilot_datasets(cfg, reader)
-        return train
+def train_dataset(cfg):
     return data.filter_prompt_length(data.load_train(cfg.data.train), cfg.model, cfg.max_prompt_len)
 
 
@@ -45,11 +39,11 @@ def run(cfg):
             if directory != paths.ROOT / "src" / module.__name__:
                 raise RuntimeError(f"smoke imported {module.__name__} from {directory}")
             print(f"[smoke rank {state.process_index}] {module.__name__} imported from {directory}", flush=True)
-    ckpt = last_complete_checkpoint(out)
+    ckpt = paths.last_complete_checkpoint(out)
     config_path = out / "config.yaml"
     reader = data.pilot_reader(cfg)
     identity = data.policy_reader_identity(cfg, reader, config_path, ckpt, training=True)
-    rows = train_dataset(cfg, reader) if reader else None
+    rows = data.pilot_datasets(cfg, reader)[0] if reader else None
     if state.is_main_process:
         paths.job_dir(out)
         if not reader or not config_path.exists():

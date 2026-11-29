@@ -8,7 +8,7 @@ def test_td_assigns_full_increment_to_each_token_and_own_reward_at_end():
     mask_nT = torch.tensor([[1, 1, 1, 1, 1, 1, 0, 0]] * 4)
     values = [{2: .75, 4: .5, 5: .9}] * 3 + [{}]
     boxes = [(5, 6, "1")] * 4
-    adv_nT, _, support_nT = td_coefficients(
+    adv_nT, support_nT = td_coefficients(
         torch.tensor([1., -1., 0., -1.]), torch.tensor([.4999, .4999, 0., .4999]), mask_nT,
         boxes, values, torch.tensor([1., 0., 1., 0.]), torch.tensor([.5, .5, 1., .5]), 1.,
     )

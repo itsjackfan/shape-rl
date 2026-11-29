@@ -9,6 +9,7 @@ from omegaconf import OmegaConf
 
 
 ROOT = Path(__file__).resolve().parents[2]
+STATE_FILE = "shape_state.pt"  # Written last to mark a complete checkpoint.
 
 
 def exp_name() -> str:
@@ -50,20 +51,22 @@ def run_dir(cfg) -> Path:
     return Path(cfg.output_root) / cfg.exp / cfg.ablation
 
 
-def fresh_dir(path) -> Path:
+def job_dir(path) -> Path:
+    """Create a fresh output directory, allowing an existing directory only on a Slurm restart."""
     path = Path(path)
-    if path.exists():
+    restart = int(os.environ.get("SLURM_RESTART_COUNT", 0)) > 0
+    if not restart and path.exists():
         raise FileExistsError(f"{path} exists; outputs are never overwritten. Pick a new ablation name.")
-    path.mkdir(parents=True)
+    path.mkdir(parents=True, exist_ok=restart)
     return path
 
 
-def job_dir(path) -> Path:
-    """Create a fresh output directory, allowing an existing directory only on a Slurm restart."""
-    if int(os.environ.get("SLURM_RESTART_COUNT", 0)) > 0:
-        Path(path).mkdir(parents=True, exist_ok=True)
-        return Path(path)
-    return fresh_dir(path)
+def last_complete_checkpoint(out) -> str | None:
+    """Return the highest-step checkpoint with its final state file, or None."""
+    from transformers.trainer_utils import PREFIX_CHECKPOINT_DIR
+
+    done = [d for d in Path(out).glob(f"{PREFIX_CHECKPOINT_DIR}-*") if (d / STATE_FILE).exists()]
+    return str(max(done, key=lambda d: int(d.name.split("-")[-1]))) if done else None
 
 
 def check_logged(log_path, exp: str, ablation: str):

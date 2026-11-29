@@ -38,17 +38,6 @@ def last_boxed(text: str) -> str | None:
     return b[1] if b else None
 
 
-def first_boxed(text: str) -> tuple[int, str] | None:
-    """Return the exclusive character end and argument of the first complete box, or None."""
-    i = text.find("\\boxed")
-    while i >= 0:
-        b = _boxed_at(text, i)
-        if b:
-            return b
-        i = text.find("\\boxed", i + 1)
-    return None
-
-
 @lru_cache(maxsize=1 << 16)
 def _match(gold: str, pred: str) -> bool:
     return verify(parse(f"${gold}$"), parse(f"${pred}$"))

@@ -11,13 +11,13 @@ def td_coefficients(plain_n, std_n, mask_nT, boxes, values, rewards_n, means_n, 
     """Mix the original advantage with each span's value change divided by (group reward standard deviation + 1e-4).
     Each token gets the full scaled change, starting from the group mean and ending at the observed reward.
     The final span includes the first box through its exclusive end. A constant-reward group gets zero span credit.
-    Return the mixed advantage, its difference from the masked original and a support mask. At zero weight, return
-    the masked original, zero correction and an all-false mask. Otherwise the mask marks valid tokens between two
-    sampled prefixes. The initial mean and final reward do not count as sampled endpoints."""
+    Return the mixed advantage and a support mask. At zero weight, return the masked original and an all-false mask.
+    Otherwise the mask marks valid tokens between two sampled prefixes. The initial mean and final reward
+    do not count as sampled endpoints."""
     plain_nT = plain_n[:, None] * mask_nT
     support_nT = torch.zeros_like(mask_nT, dtype=torch.bool)
     if weight == 0:
-        return plain_nT, torch.zeros_like(plain_nT), support_nT
+        return plain_nT, support_nT
 
     td_nT = torch.zeros_like(plain_nT)
     scale_n = (std_n != 0) / (std_n + 1e-4)
@@ -33,7 +33,7 @@ def td_coefficients(plain_n, std_n, mask_nT, boxes, values, rewards_n, means_n, 
 
     td_nT *= mask_nT
     adv_nT = (1 - weight) * plain_nT + weight * td_nT
-    return adv_nT, adv_nT - plain_nT, support_nT & mask_nT.bool()
+    return adv_nT, support_nT & mask_nT.bool()
 
 
 def _correlation(x_S, y_S):

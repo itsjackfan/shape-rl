@@ -244,7 +244,7 @@ class SampledStep(StepCredit):
         args = (plain_n, std_n, mask_nT, boxes, values)
         if self.rule == "td":
             means_n = grouped.mean(1).repeat_interleave(G)[local]
-            adv_nT, _, support_nT = td_coefficients(*args, rewards_N[local], means_n, self.weight)
+            adv_nT, support_nT = td_coefficients(*args, rewards_N[local], means_n, self.weight)
         else:
             adv_nT, _, support_nT = self._coefficients(*args, map(pairwise, positions))
 
