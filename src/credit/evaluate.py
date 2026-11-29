@@ -502,9 +502,8 @@ def _extract_tasks(which, problems, limit):
     return points, references
 
 
-def _state_pairs(encoder, prompt, response, positions):
-    """Yield (adapted, adapter off) cue states in position order. Both reads advance through identical token
-    slices. A request for only the final reference reads the response up to that position in one slice."""
+def cue_states(encoder, prompt, response, positions, adapters=("cue", "off")):
+    """Yield one cue state per adapter mode at each increasing response offset, including the bare prompt at zero."""
     cache = encoder.extend(prompt, None)
     previous = 0
     for t in positions:
@@ -512,21 +511,32 @@ def _state_pairs(encoder, prompt, response, positions):
             tokens = response[previous:t]
             cache = encoder.extend(tokens, cache)
             previous = t
-        adapted_D = encoder.branch(cache, adapter="cue").cpu().numpy()
-        released_D = encoder.branch(cache, adapter="off").cpu().numpy()
-        yield adapted_D, released_D
+        yield tuple(encoder.branch(cache, adapter=mode).cpu().numpy() for mode in adapters)
 
 
 def _extract_rows(encoder, requests, references):
     keys, adapted, released = [], [], []
     for task in requests:
         positions = [task.position] if references else task.positions
-        pairs = _state_pairs(encoder, task.prompt_ids, task.response_ids, positions)
+        pairs = cue_states(encoder, task.prompt_ids, task.response_ids, positions)
         for position, (on_D, off_D) in zip(positions, pairs):
             keys.append(task.key if references else (str(task.key), position))
             adapted.append(on_D)
             released.append(off_D)
     return keys, adapted, released
+
+
+def extraction_device():
+    """Select this process's GPU and initialize its extraction group under torchrun."""
+    import torch.distributed as dist
+
+    world = int(os.environ.get("WORLD_SIZE", "1"))
+    devices = torch.cuda.device_count()
+    local = int(os.environ.get("LOCAL_RANK", "0")) % devices
+    torch.cuda.set_device(local)
+    if world > 1:
+        dist.init_process_group("gloo" if world > devices else "nccl")
+    return f"cuda:{local}", dist.get_rank() if world > 1 else 0, world
 
 
 @torch.no_grad()
@@ -544,7 +554,7 @@ def extract(which, checkpoint, folder, problems=None, limit=None, precision="bfl
     if precision == "float32" and any(find_spec(pkg) for pkg in ("fla", "causal_conv1d")):
         raise ValueError("float32 extraction requires a Python path without fla or causal_conv1d")
 
-    from .encoder import Encoder
+    from .encoder import extraction_encoder
     import torch.distributed as dist
 
     folder = Path(folder)
@@ -554,17 +564,10 @@ def extract(which, checkpoint, folder, problems=None, limit=None, precision="bfl
         raise FileExistsError(f"{folder} holds {len(stale)} {which} shards of a run with more than {count} ranks")
     saved = torch.load(checkpoint, weights_only=False, map_location="cpu")
     check_reader_args(saved.get("args", {}))
-    local = int(os.environ.get("LOCAL_RANK", "0")) % torch.cuda.device_count()
-    torch.cuda.set_device(local)
-    distributed = count > 1
-    if distributed:  # NCCL requires a separate GPU for each local rank.
-        dist.init_process_group("gloo" if count > torch.cuda.device_count() else "nccl")
-    rank, world = (dist.get_rank(), dist.get_world_size()) if distributed else (0, 1)
+    device, rank, world = extraction_device()
     start = time.monotonic()
 
-    r = saved["lora"][0][0].shape[0]
-    encoder = Encoder(r=r, alpha=r, dev=f"cuda:{local}")
-    encoder.load_state_dict(saved)
+    encoder = extraction_encoder(saved, device)
     del saved
     if precision == "float32":
         # Casting after loading preserves the stored weight values for the precision comparison.
@@ -589,7 +592,7 @@ def extract(which, checkpoint, folder, problems=None, limit=None, precision="bfl
              akeys_g=np.array([g for _, g in anchors], dtype=int), aon=matrix(aon), aoff=matrix(aoff))
     elapsed = (time.monotonic() - start) / 60
     print(f"[extract {which} {rank}] {len(keys)} points, {len(anchors)} references, {elapsed:.1f} min")
-    if distributed:
+    if world > 1:
         dist.barrier()
         dist.destroy_process_group()
     return path

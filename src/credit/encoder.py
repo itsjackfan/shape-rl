@@ -63,13 +63,13 @@ class _Adapter(nn.Module):
 
 class Encoder:
     def __init__(self, r=16, alpha=16, dtype=torch.bfloat16, dev='cuda',
-                 model=None, tokenizer=None, read_layer=32):
+                 model=None, tokenizer=None, read_layer=32, model_path=MODEL):
         if tokenizer is None:
             from transformers import AutoTokenizer
-            tokenizer = AutoTokenizer.from_pretrained(MODEL)
+            tokenizer = AutoTokenizer.from_pretrained(model_path)
         if model is None:
             from shape_rl.hidden import load_model
-            model = load_model(MODEL, dtype=dtype).to(dev)
+            model = load_model(model_path, dtype=dtype).to(dev)
         self.dev, self.model = dev, model
         self._cue = torch.tensor([tokenizer.encode(CUE, add_special_tokens=False)], device=dev)
         self._marks = {k: tokenizer.encode(f'(mark: {v})\n', add_special_tokens=False)
@@ -166,6 +166,16 @@ class Encoder:
         caches = [handle._cue_source(position) for handle, position in items]
         with torch.set_grad_enabled(grad):
             return self.branch_batch(caches, adapter=adapter)
+
+
+def extraction_encoder(saved, device, **kwargs):
+    """Build the extraction encoder and load the cue adapter if supplied. The caller selects the mode at read time."""
+    if saved is None:
+        return Encoder(dev=device, **kwargs)
+    rank = saved["lora"][0][0].shape[0]
+    encoder = Encoder(r=rank, alpha=rank, dev=device, **kwargs)
+    encoder.load_state_dict(saved)
+    return encoder
 
 
 class _ReadHandle:

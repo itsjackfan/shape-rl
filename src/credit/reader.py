@@ -179,7 +179,7 @@ class GridReader:
     @torch.inference_mode()
     def _compare_offline(self, rows, values, read):
         """Read states again for the first span with unequal predictions. Return absolute errors at its endpoints."""
-        from .evaluate import _state_pairs
+        from .evaluate import cue_states
 
         spans = [(i, t - STEP, t) for i, points in enumerate(values) for t in points
                  if t - STEP in points and points[t] != points[t - STEP]]
@@ -190,7 +190,7 @@ class GridReader:
         points, refs = [{} for _ in rows], []
         for j, (prompt, prefix, arg, _) in enumerate(rows):
             def offline(positions):
-                pairs = _state_pairs(self.encoder, prompt, prefix, positions)
+                pairs = cue_states(self.encoder, prompt, prefix, positions)
                 return [on for on, _ in pairs]
             grid = range(STEP, min(times[-1] + 1, len(prefix)), STEP)
             if j == i or arg is not None:

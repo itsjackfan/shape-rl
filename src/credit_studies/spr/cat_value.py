@@ -25,9 +25,12 @@ uses all eight outcomes. The only direct comparison scores the first half's succ
 Each row of OUT/value_*.json identifies the representation, readout, budget, draw, fold and planted strength.
 before_* and all_* report change ranks, sign agreement, value ranks and calibration. fit_check ranks values within
 selected training tries at t <= T1, including tries reserved for neural readout selection. Direct values need no fit.
+The change head fits four-step value differences at t <= T1. Its point scores have no probability scale.
+The endpoint and endpoint_change heads fit probabilities on the distinct endpoints of those same spans.
+Only endpoint_change adds mean squared error on the span differences.
 
 Usage: python -m credit_studies.spr.cat_value BENCH OUT [--models DIR] [--cache DIR] [--layer 16]
-       [--reps raw,position,pca] [--plant] [--jobs 8]
+       [--reps raw,position,pca] [--heads endpoint,endpoint_change] [--plant] [--jobs 8]
 """
 import argparse
 import glob
@@ -124,6 +127,99 @@ def head_mlp(Xtr, ytr, gtr, Xte, seed):
         return f(Xtr), f(Xte)
 
 
+def head_change(Xtr, ytr, gtr, Xte, a, b):
+    """Fit ridge without an intercept on end-minus-start differences. Return one score per point and the penalty.
+    Choose the penalty by pooled squared error on pairs from held-out training problems. At the largest penalties
+    the weights point along the covariance of feature change and value change, and only their direction matters
+    for a rank score.
+    """
+    from sklearn.model_selection import GroupKFold
+
+    if not len(a):
+        raise ValueError("The change head needs a pre-answer four-step training span")
+    mu, sd = Xtr.mean(0), Xtr.std(0) + 1e-6
+    Xtr, Xte = (Xtr - mu) / sd, (Xte - mu) / sd
+    dx, dy = (Xtr[b] - Xtr[a]).astype(np.float64), ytr[b] - ytr[a]
+    groups = gtr[a]
+
+    def weights(x, y, penalties):
+        # One factorization gives the ridge coefficients for every penalty.
+        u, s, vt = np.linalg.svd(x, full_matrices=False)
+        return vt.T @ ((s * (u.T @ y))[:, None] / (s[:, None] ** 2 + penalties))
+
+    alpha = 1.0
+    folds = min(3, len(np.unique(groups)))
+    if folds >= 2:
+        grid = 10.0 ** np.arange(-2, 9)
+        error = np.zeros(len(grid))
+        for train, valid in GroupKFold(folds).split(dx, dy, groups):
+            pred = dx[valid] @ weights(dx[train], dy[train], grid)
+            error += ((pred - dy[valid, None]) ** 2).sum(0)
+        alpha = grid[error.argmin()]
+    w = weights(dx, dy, alpha)[:, 0]
+    return Xtr @ w, Xte @ w, float(alpha)
+
+
+def fit_endpoint_logit(X, y, penalty, a=(), b=(), change_weight=0.0):
+    """Minimize mean endpoint log loss plus L2 on the slopes and weighted mean squared span error."""
+    from scipy.optimize import minimize
+    from scipy.special import expit
+
+    def objective(w):
+        z = X @ w[:-1] + w[-1]
+        p = expit(z)
+        loss = (np.logaddexp(0, z) - y * z).mean() + 0.5 * penalty * (w[:-1] @ w[:-1])
+        grad = (p - y) / len(y)
+        if change_weight:
+            error = (p[b] - p[a]) - (y[b] - y[a])
+            loss += change_weight * (error @ error) / len(a)
+            delta = 2 * change_weight * error / len(a)
+            np.add.at(grad, b, delta * p[b] * (1 - p[b]))
+            np.add.at(grad, a, -delta * p[a] * (1 - p[a]))
+        return loss, np.r_[X.T @ grad + penalty * w[:-1], grad.sum()]
+
+    fit = minimize(objective, np.zeros(X.shape[1] + 1), jac=True, method="L-BFGS-B",
+                   options={"maxiter": 2000})
+    if not fit.success:
+        raise RuntimeError(f"Endpoint fit failed: {fit.message}")
+    return fit.x
+
+
+def head_endpoint(Xtr, ytr, gtr, Xte, a, b, seed, change_weight):
+    """Count each distinct endpoint once and each eligible span once. Both losses are means.
+    With at least five eligible problems, choose L2 by endpoint-only log loss on a fifth of them.
+    Refit on all eligible endpoints. A fixed change weight of one gives the span mean unit weight.
+    """
+    from scipy.special import expit
+
+    if not len(a):
+        raise ValueError("The endpoint heads need a pre-answer four-step training span")
+    points = np.union1d(a, b)
+    a, b = np.searchsorted(points, [a, b])
+    X, y, groups = Xtr[points].astype(np.float64), ytr[points], gtr[points]
+    problems = np.unique(groups)
+    penalty = 0.01
+    if len(problems) >= 5:
+        held = np.random.default_rng(seed).choice(problems, len(problems) // 5, replace=False)
+        valid = np.isin(groups, held)
+        train = X[~valid]
+        mu, sd = train.mean(0), train.std(0) + 1e-6
+        train, test = (train - mu) / sd, (X[valid] - mu) / sd
+
+        def log_loss(alpha):
+            w = fit_endpoint_logit(train, y[~valid], alpha)
+            z = test @ w[:-1] + w[-1]
+            return (np.logaddexp(0, z) - y[valid] * z).mean()
+
+        penalty = min(10.0 ** np.arange(-4, 1), key=log_loss)
+
+    mu, sd = X.mean(0), X.std(0) + 1e-6
+    w = fit_endpoint_logit((X - mu) / sd, y, penalty, a, b, change_weight)
+    slope = w[:-1] / sd
+    intercept = w[-1] - mu @ slope
+    return expit(Xtr @ slope + intercept), expit(Xte @ slope + intercept), penalty
+
+
 def category_value(B: Path, P: pd.DataFrame, I: pd.DataFrame, H: np.ndarray, ck: dict, li: int):
     """Return the probability-weighted mean of category grades from other responses to the same problem.
     An unmatched answer gets the checkpoint’s unmatched success rate, and a missing answer gets zero.
@@ -163,6 +259,7 @@ def category_value(B: Path, P: pd.DataFrame, I: pd.DataFrame, H: np.ndarray, ck:
 
 
 HEADS = {"logistic": head_logistic, "mlp": head_mlp}
+ENDPOINT_WEIGHTS = {"endpoint": 0.0, "endpoint_change": 1.0}
 
 
 def within_rank(pred, y, prob):
@@ -252,7 +349,12 @@ def main():
     ap.add_argument("--jobs", type=int, default=8)
     ap.add_argument("--first", default=None)
     ap.add_argument("--direct-file", default=None)
+    choices = ", ".join([*HEADS, "change", *ENDPOINT_WEIGHTS])
+    ap.add_argument("--heads", default=",".join(HEADS), help=f"comma-separated heads: {choices}")
     args = ap.parse_args()
+    heads = args.heads.split(",")
+    if set(heads) - {*HEADS, "change", *ENDPOINT_WEIGHTS}:
+        ap.error(f"--heads accepts {choices}")
 
     B, OUT = Path(args.bench), Path(args.out)
     OUT.mkdir(parents=True, exist_ok=True)
@@ -386,14 +488,26 @@ def main():
             if budget < len(tr_p) else tr_p
         )
         tr, te = np.isin(prob, tr_p), np.isin(prob, te_p)
-        fit_tr, pred_te = HEADS[head](Xr[tr], y[tr], prob[tr], Xr[te], seed=draw)
+        k_tr = tr & before
+        penalty = None
+        if head == "change" or head in ENDPOINT_WEIGHTS:
+            ok = k_tr[a4] & k_tr[b4]
+            local = np.cumsum(tr) - 1
+            inputs = Xr[tr], y[tr], prob[tr], Xr[te], local[a4[ok]], local[b4[ok]]
+            if head == "change":
+                fit_tr, pred_te, penalty = head_change(*inputs)
+            else:
+                fit_tr, pred_te, penalty = head_endpoint(*inputs, draw, ENDPOINT_WEIGHTS[head])
+        else:
+            fit_tr, pred_te = HEADS[head](Xr[tr], y[tr], prob[tr], Xr[te], seed=draw)
         pred = np.full(len(y), np.nan)
         pred[te] = pred_te
 
-        k_tr = tr & before
         fit_try = within_try_rank(fit_tr[k_tr[tr]], y[k_tr], trace[k_tr])
         row = dict(rep=rep, head=head, planted=plant, budget=budget, draw=draw, fold=fold, fit_check=fit_try,
                    fit_check_within_problem=within_rank(fit_tr, y[tr], prob[tr]))
+        if penalty is not None:
+            row["penalty"] = penalty
 
         for name, keep in (("before", before), ("all", np.ones(len(y), bool))):
             k = te & keep
@@ -402,7 +516,7 @@ def main():
             rho1, _, _ = change_score(pred, y, prob, a1[ok1], b1[ok1])
             rho_mid, _, _ = change_score(pred, y, prob, a4[ok4 & mid4], b4[ok4 & mid4])
             dp, dy = pred[b4[ok4]] - pred[a4[ok4]], y[b4[ok4]] - y[a4[ok4]]
-            gap, mse = calibration(pred[k], y[k])
+            gap, mse = (np.nan, np.nan) if head == "change" else calibration(pred[k], y[k])
             row.update({
                 f"{name}_rank": within_rank(pred[k], y[k], prob[k]),
                 f"{name}_rank_within_try": within_try_rank(pred[k], y[k], trace[k]),
@@ -427,7 +541,7 @@ def main():
 
     from joblib import Parallel, delayed
 
-    jobs = [(rep, X, head, plant, budget, draw, fold) for rep, X in reps.items() for head in HEADS
+    jobs = [(rep, X, head, plant, budget, draw, fold) for rep, X in reps.items() for head in heads
             for plant in ([0, 1, 4, 24] if args.plant else [0]) for budget in (10, 40, 136)
             for draw in range(5 if budget < 136 else 1) for fold in (0, 1)]
     for row in Parallel(n_jobs=args.jobs, return_as="generator")(delayed(one_run)(*j) for j in jobs):

@@ -42,6 +42,7 @@ uses. `design/` holds design notes: they record decisions and are not documentat
 | `early_credit_coverage.py` | Count eligible spans, the tokens between two selected positions in a sampled response, before its answer. |
 | `early_credit_storage.py` | Limit the combined size of published compressed records across concurrent sampling shards. |
 | `early_credit_score.py` | Score early credit within a try, one sampled response per problem. |
+| `early_credit_reader.py` | Write reader values for the measured prefixes using the seven saved siblings. |
 | `early_credit_sizing.py` | Use development responses to estimate precision and token cost for ranking changes in answer correctness probability. |
 | `stretch_boundaries_report.py` | Compare paragraph, line and fixed-token boundaries for early spans in sampled responses. |
 | `stretch_boundaries.py` | Export helpers for selecting boundaries in response tokens using only text available at each position. |

@@ -429,6 +429,22 @@ def score(records, values=None, config=None, coverage_only=False, restart_checks
                 paragraph_control_available=has_control, paragraph_minus_line=control)
 
 
+def selected_records(root, manifest, rank=0, world=1):
+    """Yield this rank's complete records in manifest order, with saved tokens intact."""
+    ids = manifest["selected_ids"]
+    if len(set(ids)) != len(ids):
+        raise ValueError("Duplicate selected problem IDs")
+    for prompt_id in ids[rank::world]:
+        with gzip.open(root / "records" / prompt_id[:2] / f"{prompt_id}.json.gz", "rt") as handle:
+            record = json.load(handle)
+        if record["prompt_id"] != prompt_id or not record.get("complete", False):
+            raise ValueError(f"Incomplete or mismatched record for {prompt_id}")
+        expected = manifest.get("config")
+        if expected is not None and record["config"] != expected:
+            raise ValueError(f"Configuration mismatch for {prompt_id}")
+        yield record
+
+
 def load_dataset(root, *, restart_checks_only=False):
     """Read exactly the selected IDs, rejecting incomplete or mismatched records."""
     root = Path(root)
@@ -438,18 +454,8 @@ def load_dataset(root, *, restart_checks_only=False):
                   and manifest.get("permitted_scoring") == "evaluation")
     if not evaluation and not restart_checks_only:
         raise ValueError("Dataset manifest permits only --restart-checks-only")
-    ids = manifest["selected_ids"]
-    if len(set(ids)) != len(ids):
-        raise ValueError("Duplicate selected problem IDs")
     records = []
-    for prompt_id in ids:
-        with gzip.open(root / "records" / prompt_id[:2] / f"{prompt_id}.json.gz", "rt") as handle:
-            record = json.load(handle)
-        if record["prompt_id"] != prompt_id or not record.get("complete", False):
-            raise ValueError(f"Incomplete or mismatched record for {prompt_id}")
-        expected = manifest.get("config")
-        if expected is not None and record["config"] != expected:
-            raise ValueError(f"Configuration mismatch for {prompt_id}")
+    for record in selected_records(root, manifest):
         for field in ("prompt_ids", "token_ids", "sibling_token_ids"):
             record.pop(field, None)
         records.append(record)

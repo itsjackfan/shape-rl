@@ -3,7 +3,7 @@ A peer is another try of the problem. Standardize query and ending states with t
 then subtract separate mean states estimated outside the held-out fold. This keeps the common direction of a
 problem's answer bank. For each answer c, divide the mean query-to-reference cosine distance by the mean distance
 between distinct references of c. Include one extra pair at the training-fold median within-answer distance in the
-denominator. This gives a singleton a scale. The distance feature is the smallest of these ratios.
+denominator. This gives a singleton a scale. The distance row ranks the smallest of these ratios directly.
 
 Let p be the five-coefficient reader's unseen probability with strictly pre-answer centring peers. Fit
 logit(p_corrected) = logit(p) + a + b*z on answered tries strictly before their first answer, where z is the
@@ -14,7 +14,11 @@ share one bank with both tries removed. For a fixed-bank pair, exactly one answe
 use the same readout position and centring peers. Grades enter only when computing values and assessing credit.
 
 Usage: python -m credit_studies.peer_banks.bank_absence_credit OUT_DIR SOURCE [OPTIONS] [ENTRY ...]
-SOURCE is STATES_FOLDER,CHECKPOINT_PT for a reader with five coefficients and no extra unseen term.
+SOURCE is STATES_FOLDER,CHECKPOINT_PT or STATES_FOLDER,off for frozen states. For a reader with learned centres
+or with mismatch coefficients (seven or eight coefficients), use its adapted states with the frozen readout's
+coefficients for the starting odds and named-answer probabilities.
+The fixed-bank rows are then distance, on, shuffled and planted. Span credit uses the same head, with the
+uncorrected value saved as 'frozen head'.
 --centre-from=STATES_FOLDER,CHECKPOINT_PT supplies alternate mean states on the same points and references.
 --relative-to-peers subtracts the mean feature of other tries' nearby pre-answer points for the endpoint read.
 ENTRY is NAME=VALUES_NPZ[:KEY] for an additional credit comparison. OUT_DIR must be new.
@@ -24,7 +28,7 @@ value = (1-q) * named value + q * unseen grade. The conditional probabilities of
 shuffled exchanges the feature at random within pairs or permutes endpoints within problem, 256-token band and
 side of the answer.
 planted fits a noisy signed absence label whose strength increases toward the answer, with fixed noise per try.
-Unanswered tries keep the native probability for this control. report.json gives fold fits, fixed-bank discrimination
+Unanswered tries keep the starting probability for this control. report.json gives fold fits, fixed-bank discrimination
 and credit ranks by answer overlap and span distance, including the weight-one sum with outcome-by-length allocation.
 
 Dimensions: N points, A references, C categories, D features, S spans, K folds, P problems, R draws, Q coefficients.
@@ -273,10 +277,10 @@ def cross_fit(endpoints, pairs, train_N):
     return fits
 
 
-def discrimination(pairs):
+def discrimination(pairs, names=('historical', 'native', 'distance', 'on', 'shuffled', 'planted')):
     """Score whether the absent answer has the higher score. Split ties and weight problems equally."""
     rows = {}
-    for name in ('historical', 'native', 'distance', 'on', 'shuffled', 'planted'):
+    for name in names:
         matched = pairs if name == 'historical' else pairs[pairs.native.notna()]
         inside, outside = (matched[matched.label == label].reset_index(drop=True) for label in (0, 1))
         correct = won((outside[name] - inside[name]).to_numpy())
@@ -286,7 +290,7 @@ def discrimination(pairs):
     return rows
 
 
-def credit_by_kind(points, meta, kinds, values):
+def credit_by_kind(points, meta, kinds, values, baseline='native'):
     """Rank value changes on shared spans by answer group and distance. For pre-answer spans, also add each change
     to the grade advantage allocated by span length.
     """
@@ -308,11 +312,11 @@ def credit_by_kind(points, meta, kinds, values):
             keep_S = mask_S & kind_N[a_S]
             args = (prob_N[a_S[keep_S]], keys_N[a_S[keep_S]], probs_P, draws_RP)
             changes = {k: (d[keep_S], dy_S[keep_S]) for k, d in delta.items()}
-            block = {'spans': int(keep_S.sum()), 'value change': cell_report(changes, ['native', 'shuffled'], *args)}
+            block = {'spans': int(keep_S.sum()), 'value change': cell_report(changes, [baseline, 'shuffled'], *args)}
             if cell.startswith('before'):
                 allocated = {k: (allocation_S[keep_S] + v, y) for k, (v, y) in changes.items()}
                 allocated['length allocation'] = (allocation_S[keep_S], dy_S[keep_S])
-                block['length allocation plus change'] = cell_report(allocated, ['native', 'length allocation'], *args)
+                block['length allocation plus change'] = cell_report(allocated, [baseline, 'length allocation'], *args)
             report[f'{kind} | {cell}'] = block
     return report
 
@@ -324,7 +328,9 @@ def main():
     points, meta = score_points('old')
     readout0 = torch.load(A_ROOT / 'adapter/v2/readout0.pt', map_location='cpu', weights_only=False)
     states, mode, q_Q, handle = open_read(source, readout0)
-    assert handle is None, 'fixed-bank comparator requires the five-coefficient reader'
+    frozen_head = handle is not None or len(q_Q) in (7, 8)  # learned centres, or the two mismatch coefficients
+    if frozen_head:
+        q_Q = np.asarray(readout0['params'], float)
     lagging = open_read(centre_from, readout0)[:2] if centre_from else None
     kinds = kinds_of_tries(points, meta, states)
     gap_N = points['first'].to_numpy() - points.t.to_numpy()
@@ -352,9 +358,16 @@ def main():
     fits = cross_fit(endpoints, pairs, train_N)
 
     keys_N, t_N = points.trace_id.to_numpy().astype(str), points.t.to_numpy()
-    saved = Path(source.split(',')[0]) / 'score_old.values.npz'
-    historical_N = saved_values(f'{saved}:{mode}', keys_N, t_N)
-    values = {'historical': historical_N, 'native': fields['value']}
+    if not frozen_head:
+        saved = Path(source.split(',')[0]) / 'score_old.values.npz'
+        values = {'historical': saved_values(f'{saved}:{mode}', keys_N, t_N)}
+        baseline = 'native'
+        fixed = discrimination(pairs)
+    else:
+        values = {}
+        baseline = 'frozen head'
+        fixed = discrimination(pairs, ('distance', 'on', 'shuffled', 'planted'))
+    values[baseline] = fields['value']
     named_N, unmatched = fields['value without the unseen slot'][rows_N], float(readout0['unm_grade'])
     for name in ('on', 'shuffled', 'planted'):
         values[name] = np.full(len(points), np.nan)
@@ -368,7 +381,9 @@ def main():
     out.mkdir(parents=True, exist_ok=False)
     np.savez(out / 'score_old.values.npz', keys=keys_N, t=t_N, **values)
     report = {'source': source, 'options': options, 'fold by problem': folds.to_dict(), 'fits': fits,
-              'fixed bank': discrimination(pairs), 'credit': credit_by_kind(points, meta, kinds, values)}
+              'fixed bank': fixed, 'credit': credit_by_kind(points, meta, kinds, values, baseline)}
+    if frozen_head:
+        report['base readout'] = 'adapter/v2/readout0.pt'
     (out / 'report.json').write_text(json.dumps(report, indent=1))
     print(json.dumps(report['fixed bank'], indent=1), flush=True)
 
