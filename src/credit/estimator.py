@@ -61,8 +61,8 @@ class Readout(nn.Module):
         label += f" | point centre norm {point:.4g} | reference centre norm {reference:.4g}"
         return label
 
-    def terms(self, *args, peers=None):
-        return group_terms(*args, centres=self.centres, peers=peers, peer_match=self.peer_match)
+    def terms(self, *args):
+        return group_terms(*args, centres=self.centres, peer_match=self.peer_match)
 
     def mismatch_totals(self):
         if self.peer_match or self.centres is not None:
@@ -124,54 +124,6 @@ def std_refs(states_JD, mean_D, sd_D):
     return refs_JD, others_JD, states_JD, sd_D
 
 
-class _PairedBanks:
-    """Exclude the query. If a matching peer exists, choose a different category uniformly among those present.
-    The common bank excludes the query and both chosen categories. Let k be the smaller of the two peer counts.
-    Add k random matching peers to one copy and k peers of the chosen alternative to the other, without replacement.
-    Keep the pair fixed across positions and average its losses per prefix. Use the full peer bank when no pair exists
-    or when singleton skipping is enabled, k is one and the common bank is empty."""
-    def __init__(self, categories_J, rng, device, skip_singleton_pairs=False):
-        size = len(categories_J)
-        present_JJ = ~np.eye(size, dtype=bool)
-        absent_JJ = present_JJ.copy()
-        paired_J = np.zeros(size, dtype=bool)
-        for j, answer in enumerate(categories_J):
-            same = np.flatnonzero((categories_J == answer) & present_JJ[j])
-            foils = np.unique(categories_J[categories_J != answer])
-            if not len(same) or not len(foils):
-                continue
-            foil = rng.choice(foils)
-            other = np.flatnonzero(categories_J == foil)
-            k = min(len(same), len(other))
-            common = present_JJ[j] & (categories_J != answer) & (categories_J != foil)
-            # Drawing even for a skipped pair keeps samples for subsequent tries independent of the skip setting.
-            kept_same = rng.choice(same, k, replace=False)
-            kept_other = rng.choice(other, k, replace=False)
-            if skip_singleton_pairs and k == 1 and not common.any():
-                continue
-            present_JJ[j] = absent_JJ[j] = common
-            present_JJ[j, kept_same] = True
-            absent_JJ[j, kept_other] = True
-            paired_J[j] = True
-
-        self._peers = torch.tensor(np.concatenate([present_JJ, absent_JJ]), dtype=torch.float32, device=device)
-        self._paired = torch.tensor(paired_J, device=device)
-
-    def views(self, own_N):
-        """Return point rows, keys for tracking each bank's forecasts, peer masks, and point rows with two banks."""
-        extra = torch.where(self._paired[own_N])[0]
-        rows = torch.cat([torch.arange(len(own_N), device=own_N.device), extra])
-        keys = torch.cat([own_N, own_N[extra] + len(self._paired)])
-        return rows, keys, self._peers[keys], extra
-
-    @staticmethod
-    def mean_per_prefix(values, extra):
-        n = len(values) - len(extra)
-        means = values[:n].clone()
-        means[extra] = (values[extra] + values[n:]) * 0.5
-        return means
-
-
 def peer_cosines(centered_D, centered_JD):
     return F.normalize(centered_JD, dim=-1) @ F.normalize(centered_D, dim=-1)
 
@@ -210,7 +162,7 @@ def peer_scores(point_D, peers_ND, refs_JD, spreads, membership_CJ):
     return score_C, count_C, mismatch
 
 
-def _peer_group_terms(states_ND, owner_N, selected_N, position, refs, category_J, sd_D, peers):
+def _peer_group_terms(states_ND, owner_N, selected_N, position, refs, category_J, sd_D):
     _, _, raw_JD, ref_sd_D, *order = refs
     device = states_ND.device
     try_J = order[0] if order else torch.arange(len(raw_JD), device=device)
@@ -223,9 +175,9 @@ def _peer_group_terms(states_ND, owner_N, selected_N, position, refs, category_J
         empty_PC = states_ND.new_empty((0, len(category_C)))
         return empty_PC, empty_PC, selected_P, empty_PC[:, 0], empty_PC[:, 0]
     rows = []
-    for p, n in enumerate(selected_P.unbind()):
+    for n in selected_P.unbind():
         same_N = points_N[owner_N[points_N] != owner_N[n]]
-        keep_J = bank_J != owner_N[n] if peers is None else peers[p, bank_J].bool()
+        keep_J = bank_J != owner_N[n]
         kept_J = bank_J[keep_J]
         rows.append(peer_scores(states_ND[n], states_ND[same_N], raw_JD[kept_J],
                                 (sd_D, ref_sd_D), membership_CJ[:, kept_J]))
@@ -239,11 +191,11 @@ def _peer_group_terms(states_ND, owner_N, selected_N, position, refs, category_J
 
 
 def group_terms(states_ND, owner_N, selected_N, position, refs, category_J, mean_D, sd_D,
-                centres=None, peers=None, peer_match=False):
+                centres=None, peer_match=False):
     """Return category scores, counts, target indices, log positions and an optional unmatched-answer feature.
-    Select points with a mask or with row indices and a peer mask for each selection."""
+    Select points with a mask or row indices."""
     if peer_match:
-        return _peer_group_terms(states_ND, owner_N, selected_N, position, refs, category_J, sd_D, peers)
+        return _peer_group_terms(states_ND, owner_N, selected_N, position, refs, category_J, sd_D)
     reference_JD, others_JD, raw_JD, reference_sd_D = refs
     centered_PD = centred_points(states_ND, mean_D, sd_D)[selected_N]
     owner_P = owner_N[selected_N]
@@ -311,10 +263,10 @@ class Pass:
     def ids(self, i):
         meta = self.data.meta
         source = self.tries[meta.prompt_id.values[i]]
-        prompt = [int(v) for v in source[1]]
+        prompt = [int(v) for v in source[0]]
         if i in self.marks:
             prompt += self.encoder.mark_tokens(self.marks[i])
-        return prompt, [int(v) for v in source[2][int(meta.g.values[i])]]
+        return prompt, [int(v) for v in source[1][int(meta.g.values[i])]]
 
     def _read(self, rows, groups, result):
         positions = {int(i): [] for i in rows}
@@ -331,7 +283,7 @@ class Pass:
         return handles
 
     def _targets(self, own, tgt, logits, future):
-        """Visit positions from last to first. Each try and bank keeps its own later forecasts, nearest first.
+        """Visit positions from last to first. Each try keeps its own later forecasts, nearest first.
         With a later forecast, return (one_hot(answer) + 2 * mean(later)) / 3 and weight 3.
         Average up to five available forecasts. All target forecasts are detached.
         Without a later forecast, return the hard target with weight 1."""
@@ -346,12 +298,9 @@ class Pass:
                 future.setdefault(int(j), []).insert(0, logits[row].exp())
         return torch.stack(targets), torch.tensor(weights, device=logits.device)
 
-    def _loss(self, H, own, mask, t, refs, cats, ro, grad, future, result, banks=None):
+    def _loss(self, H, own, mask, t, refs, cats, ro, grad, future, result):
         selected = torch.ones_like(mask) if grad else mask
-        keys, peers = own, None
-        if banks is not None:
-            selected, keys, peers, extra = banks.views(own)
-        sc, cnt, tgt, u, feature = ro.terms(H, own, selected, t, refs, cats, *self.stats[:2], peers=peers)
+        sc, cnt, tgt, u, feature = ro.terms(H, own, selected, t, refs, cats, *self.stats[:2])
         if result.mismatch_totals is not None and (ro.peer_match or ro.centres is not None):
             loss_points = mask[selected]
             result.add_mismatch(feature[loss_points], tgt[loss_points] == cnt.shape[1])
@@ -359,17 +308,13 @@ class Pass:
         loss = F.cross_entropy(logits, tgt, reduction='none')
         if grad:
             logp = F.log_softmax(logits, -1)
-            target, weight = self._targets(keys, tgt, logp.detach(), future)
+            target, weight = self._targets(own, tgt, logp.detach(), future)
             weighted = weight * _soft_cross_entropy(target, logp)
-            if banks is not None:
-                weighted = banks.mean_per_prefix(weighted, extra)
-                loss = banks.mean_per_prefix(loss, extra)
             total = weighted[mask].sum()
             return loss[mask], total
         return loss, loss.sum()
 
-    def run(self, p, ro_on, ro_off=None, grad=False, norm=1., bank_rng=None,
-            skip_singleton_pairs=False):
+    def run(self, p, ro_on, ro_off=None, grad=False, norm=1.):
         result = PassResult()
         ordinary = getattr(self.data, 'future', None)
         if ordinary is not None:
@@ -381,9 +326,6 @@ class Pass:
         rows, groups = problem.try_rows_J, problem.groups
         categories_J = pd.factorize(self.data.meta.cat.values[rows])[0]
         cats = torch.tensor(categories_J, device=dev)
-        banks = None
-        if grad and bank_rng is not None:
-            banks = _PairedBanks(categories_J, bank_rng, dev, skip_singleton_pairs)
         pos = {int(row): i for i, row in enumerate(rows)}
         handles = self._read(rows, groups, result)
         # Accumulate reference gradients across positions before differentiating the end cue once.
@@ -402,7 +344,7 @@ class Pass:
             mask = torch.tensor(group.loss_N, device=dev)
             bank = ordinary.bank(group.rows_N[group.loss_N]) if ordinary is not None else None
             lon = self._position(handles, Aon, ids, own, mask, t, cats, ro_on,
-                                 grad, norm, future, result, banks=banks, future_bank=bank)
+                                 grad, norm, future, result, future_bank=bank)
             loff = None
             if ro_off is not None:
                 loff = self._position(handles, Aoff, ids, own, mask, t, cats, ro_off,
@@ -450,7 +392,7 @@ class Pass:
 
     def _position(
         self, handles, references, ids, own, mask, t, cats, readout, grad, norm, future, result,
-        adapter='cue', banks=None, future_bank=None
+        adapter='cue', future_bank=None
     ):
         states_BD = self.encoder.cue([(handles[i], t) for i in ids], adapter=adapter, grad=grad)
         if grad and result.centre_totals is not None:
@@ -461,7 +403,7 @@ class Pass:
             if readout.peer_match:
                 try_J = self.data.meta.g.values[self._try_ids]
                 refs += (torch.as_tensor(try_J, device=H.device),)
-            losses, total = self._loss(H, own, mask, t, refs, cats, readout, grad, future, result, banks)
+            losses, total = self._loss(H, own, mask, t, refs, cats, readout, grad, future, result)
             if future_bank is not None:
                 ce = self._future_term(future_bank, H[mask], own[mask], refs, handles, t, result, grad)
                 if grad:

@@ -10,11 +10,11 @@ N points, S spans, P problems, R draws, A references, C categories or continuati
 """
 import argparse
 from collections import defaultdict
+from typing import NamedTuple
 import json
 from pathlib import Path
 
 import numpy as np
-import pandas as pd
 import torch
 
 from . import check_reader_args
@@ -59,6 +59,19 @@ def score(which, folder, readout0, ck, out_json):
     Path(out_json).write_text(json.dumps(out, indent=1))
 
 
+class SavedQuery(NamedTuple):
+    """A scored point and the rows selecting its query, peer prefixes, and answer references."""
+
+    point_row: int
+    position: int
+    prefix_row: int
+    peer_rows: np.ndarray
+    peer_order: np.ndarray
+    reference_rows: list[int]
+    categories: np.ndarray
+    grades: np.ndarray
+
+
 class SavedReader:
     """Match each scored prefix to the extracted states of other tries on the same problem."""
 
@@ -89,7 +102,8 @@ class SavedReader:
                 ref_A = [self._reference[problem, g] for g in bank]
                 cats, grades = zip(*(answer[g] for g in bank))
                 order = np.argsort(try_N[peers], kind="stable")
-                yield i, t_N[i], prefix_N[i], prefix_N[peers], order, ref_A, np.array(cats), np.array(grades)
+                yield SavedQuery(i, t_N[i], prefix_N[i], prefix_N[peers], order,
+                                 ref_A, np.array(cats), np.array(grades))
 
     def values(self, points, meta, readout, checkpoint, which):
         """Score adapted, unadapted, and crossed prefix/reference states on the same eligible rows."""
@@ -102,12 +116,13 @@ class SavedReader:
                    "cross A": ("on", "aoff", on), "cross B": ("off", "aon", on),
                    "comparator": ("off", "aoff", comparator)}
         values = {name: np.full(len(points), np.nan) for name in methods}
-        for i, t, query, peers, order, refs, cats, grades in self._queries(points, meta, which):
+        for query in self._queries(points, meta, which):
             for name, (pk, ak, forecast) in methods.items():
                 prefixes = self._states[pk]
-                values[name][i] = forecast(prefixes[query], prefixes[peers], self._states[ak][refs],
-                                           cats, grades, t, peer_order=order)
-        _average(values, points.trace_id.to_numpy(), points.t.to_numpy(int))
+                values[name][query.point_row] = forecast(
+                    prefixes[query.prefix_row], prefixes[query.peer_rows], self._states[ak][query.reference_rows],
+                    query.categories, query.grades, query.position, peer_order=query.peer_order,
+                )
         return values
 
 
@@ -124,63 +139,19 @@ def _peer_rows(rows, try_N, t_N, i, which):
     return list(nearest.values())
 
 
-def _average(values, keys_N, t_N):
-    """At each finite point t, average finite values in (t - 768, t] of its try. A missing point stays missing."""
-    for k in ("on", "off"):
-        averaged_N = np.full(len(t_N), np.nan)
-        for _, ix_N in pd.Series(np.arange(len(t_N))).groupby(keys_N):
-            ix_N = ix_N.values[np.argsort(t_N[ix_N.values])]
-            for row in ix_N:
-                window_N = ix_N[
-                    (t_N[ix_N] <= t_N[row]) & (t_N[ix_N] > t_N[row] - 768)
-                    & np.isfinite(values[k][ix_N])
-                ]
-                if np.isfinite(values[k][row]) and len(window_N):
-                    averaged_N[row] = values[k][window_N].mean()
-        values[k + ", averaged over 768 tokens"] = averaged_N
-
-
-def _rescaled_gain(dy_S, dp_S, folds_S):
-    gain_S = np.zeros(len(dp_S))
-    for k_ in (0, 1):
-        train_S, test_S = folds_S != k_, folds_S == k_
-        s_ = float((dy_S[train_S] * dp_S[train_S]).sum() / max(float((dp_S[train_S] ** 2).sum()), 1e-12))
-        gain_S[test_S] = 2 * dy_S[test_S] * s_ * dp_S[test_S] - (s_ * dp_S[test_S]) ** 2
-    return gain_S
-
-
-def _jitter(v_N, a_S, b_S, mask_S):
-    start = {int(row): i for i, row in enumerate(a_S)}
-    first_S = np.array([
-        i for i in np.flatnonzero(mask_S)
-        if int(b_S[i]) in start and mask_S[start[int(b_S[i])]]
-    ], int)
-    second_S = np.array([start[int(b_S[i])] for i in first_S], int)
-    if len(first_S) <= 10:
-        return {}
-    delta_S = v_N[b_S] - v_N[a_S]
-    return {
-        "jitter (consecutive-change correlation)":
-            round(float(np.corrcoef(delta_S[first_S], delta_S[second_S])[0, 1]), 4),
-    }
-
-
 def _summary(points, values, which):
     """Let d be the change in sampled correctness rate and p the predicted credit. 'true change variance' averages
     the product of changes from the first four and remaining continuations. If the halves independently estimate the
     same endpoint values without bias, this estimates mean squared true change, including any nonzero mean change.
     'raw size gain' is mean(2*d*p - p²), the reduction in squared error over predicting zero.
-    'rescaled share' divides that gain by the estimated mean squared change after fitting a scale for p on the
-    other fold of problems. The size ratio is sqrt(mean(p²) / estimated mean squared change). Both ratios need
-    a positive denominator. ci95 gives the 2.5th and 97.5th percentiles of 1,000 whole-problem bootstrap draws."""
+    The size ratio is sqrt(mean(p²) / estimated mean squared change) and needs a positive denominator.
+    ci95 gives the 2.5th and 97.5th percentiles of 1,000 whole-problem bootstrap draws."""
     prob_N = points.prompt_id.values
     y_N = points.v.values
     grades_NC = np.stack(points.v_out.values) == 1
     y_a_N, y_b_N = grades_NC[:, :4].mean(1), grades_NC[:, 4:].mean(1)
     probs_P = np.unique(prob_N)
-    problem_index_N = np.searchsorted(probs_P, prob_N)
     draws_RP = bootstrap(probs_P)
-    folds_N = (np.random.default_rng(0).permutation(len(probs_P)) % 2)[problem_index_N]
     finite_N = np.all([np.isfinite(v_N) for v_N in values.values()], 0)
     out = {"points": int(len(points)), "valued by every method": int(finite_N.sum())}
     for step, lab, a_S, b_S, bins in span_groups(points, finite_N, which):
@@ -201,22 +172,16 @@ def _summary(points, values, which):
                 rank, per[nm] = change_score(v_N, y_N, prob_N, a_valid_S, b_valid_S)
                 _, ranks_R = resampled_rank(per[nm], probs_P, draws_RP)
                 dp_S = v_N[b_valid_S] - v_N[a_valid_S]
-                gain_S = _rescaled_gain(dy_S, dp_S, folds_N[a_valid_S])
                 cell[nm] = {
                     "rank": round(rank, 4),
                     "ci95": q95(ranks_R),
                     "raw size gain": round(float((2 * dy_S * dp_S - dp_S ** 2).mean()), 5),
-                    "rescaled share (diagnostic)":
-                        round(float(gain_S.mean() / mp), 4) if mp > 0 else None,
                     "change size / true change size":
                         round(float(np.sqrt((dp_S ** 2).mean() / mp)), 4) if mp > 0 else None,
                 }
-                if step == 1:
-                    cell[nm].update(_jitter(v_N, a_S, b_S, mask_S))
             for method_a, method_b in (
                 ("on", "off"), ("cross A", "off"), ("cross B", "off"),
                 ("on", "comparator"),
-                ("on, averaged over 768 tokens", "off, averaged over 768 tokens"),
             ):
                 cell[f"{method_a} minus {method_b}"] = comparison(
                     per[method_a], per[method_b], probs_P, draws_RP,
@@ -271,8 +236,6 @@ def pair(a_values_npz, b_values_npz, out_json, key_a="on", key_b=None):
                     "change size / true change size":
                         round(float(np.sqrt((dp_S ** 2).mean() / mp)), 4) if mp > 0 else None,
                 }
-                if step == 1:
-                    cell[nm].update(_jitter(v_N, a_S, b_S, mask_S))
             cell["A minus B"] = comparison(
                 per["A"], per["B"], probs_P, draws_RP, empty={"mean": None},
             )

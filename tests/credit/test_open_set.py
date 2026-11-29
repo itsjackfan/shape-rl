@@ -35,7 +35,7 @@ def small_reader():
 
     encoder = SimpleNamespace(dev="cpu", read=read, cue=cue, params=lambda: [],
                               total_size=lambda: 0., state_dict=dict, load_state_dict=lambda _: None)
-    tries = {"p": (None, [0], [[0], [1], [2]])}
+    tries = {"p": ([0], [[0], [1], [2]])}
     stats = [torch.full((2,), v) for v in (1., 2., 2., 4.)]
     return data, encoder, tries, stats
 
@@ -48,8 +48,8 @@ def test_mismatch_in_training_window_and_checking_sample(small_reader, tmp_path,
     data.problems[2] = SimpleNamespace(**(full | dict(split="checking")))
     # Fixed centres give the same known mismatch for each occurrence in either reporting window.
     monkeypatch.setattr(Readout, "update_centres", lambda self, totals: None)
-    flags = ["train", "cache", str(tmp_path), "--unseen-match",
-             "--spr-beta", "2", "--readout-lr", "0", "--log-every", "2"]
+    flags = ["cache", str(tmp_path), "--unseen-match",
+             "--readout-lr", "0", "--log-every", "2"]
     readout = dict(zip(("xmu", "xsd", "amu", "asd"), [s.numpy() for s in stats]))
     readout["params"] = [1., 0., 1., 0., -3.]
     run(parse_args(flags + ["--max-updates", "3"]), encoder, data, tries, readout)

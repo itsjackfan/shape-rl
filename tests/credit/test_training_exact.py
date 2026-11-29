@@ -17,8 +17,6 @@ from test_open_set import small_reader  # noqa: F401  (a fixture)
 CASES = {
     'plain': [],
     'peer match': ['--peer-match'],
-    'paired banks': ['--peer-match', '--paired-banks'],
-    'paired banks, singleton pairs skipped': ['--peer-match', '--paired-banks', '--skip-singleton-pairs'],
     'unseen-answer slot': ['--unseen-match'],
 }
 UPDATE_FIELDS = ('update', 'on', 'points', 'tokens', 'grad_norm', 'mismatch_totals')
@@ -49,7 +47,7 @@ def train(reader, folder, flags):
     init['params'] = [1., 0., 1., 0., -3.]
     torch.manual_seed(0)
     np.random.seed(0)
-    run(parse_args(['train', 'cache', str(folder), '--spr-beta', '2', '--spr-boundary', 'one', '--eval-every', '1',
+    run(parse_args(['cache', str(folder), '--eval-every', '1',
                     '--log-every', '1', '--max-updates', '3', '--tag', 'run', *flags]), encoder, data, tries, init)
     saved = torch.load(folder / 'run/checkpoint.pt', weights_only=False)
     log = saved['state']['log']

@@ -207,21 +207,20 @@ def plant_marks(data: TrainingData, frac: float, acc: float, seed: int = 777) ->
 
 
 def load_tries(prompt_ids, sources):
-    """Map each prompt ID to its answer, prompt tokens, eight responses capped at CAP tokens, and their full lengths."""
+    """Map each prompt ID to its prompt tokens and eight responses capped at CAP tokens."""
     want, out, files = set(prompt_ids), {}, []
     if {'math', 'gsm8k'} & set(sources):
         files += sorted(glob.glob(f'{CF}/rollout/s*.prompts.parquet'))
     if 'dapo' in sources:
         files += sorted(glob.glob(f'{_DAPO}/rollout/s*.prompts.parquet'))
     for file in files:
-        table = pq.read_table(file, columns=['prompt_id', 'answer', 'prompt_ids', 'sample_ids'],
+        table = pq.read_table(file, columns=['prompt_id', 'prompt_ids', 'sample_ids'],
                               filters=[('prompt_id', 'in', list(want))]).to_pandas()
         for row in table.itertuples():
             if row.prompt_id not in out and len(row.sample_ids) == 8:
                 out[row.prompt_id] = (
-                    row.answer, np.asarray(row.prompt_ids, np.int32),
+                    np.asarray(row.prompt_ids, np.int32),
                     [np.asarray(sample[:CAP], np.int32) for sample in row.sample_ids],
-                    [len(sample) for sample in row.sample_ids],
                 )
     return out
 
@@ -298,8 +297,8 @@ def tasks(which: str) -> tuple[list[PointTask], list[ReferenceTask]]:
     for row in anchors.itertuples():
         references.append(ReferenceTask(
             (row.prompt_id, int(row.g)),
-            [int(v) for v in tries[row.prompt_id][1]],
-            [int(v) for v in tries[row.prompt_id][2][int(row.g)]], int(row.T1),
+            [int(v) for v in tries[row.prompt_id][0]],
+            [int(v) for v in tries[row.prompt_id][1][int(row.g)]], int(row.T1),
         ))
     return points, references
 

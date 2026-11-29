@@ -107,7 +107,6 @@ class Encoder:
         return [p for adapter in self._adapters for p in adapter.cue]
 
     def _set_mode(self, mode):
-        mode = {True: 'cue', False: 'off'}.get(mode, mode)
         for adapter in self._adapters:
             adapter.select(mode)
 

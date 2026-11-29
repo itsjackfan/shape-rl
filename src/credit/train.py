@@ -1,6 +1,6 @@
 """Train a cue adapter and a readout that maps hidden-state similarities to answer-category logits.
 
-Usage: python -m credit.train train CACHE OUT --readout0 READOUT [options]
+Usage: python -m credit.train CACHE OUT --readout0 READOUT [options]
 CACHE holds saved cue states. READOUT supplies the initial coefficients and separate standardization statistics for
 prefixes and end states. Peers are other tries for the same problem. The current adapter reads their end states.
 The target combines the observed answer with up to five later forecasts, weighted by two.
@@ -38,8 +38,6 @@ class TrainingStep:
         self._optimizer = torch.optim.AdamW(groups, weight_decay=0.)
         self._rates = [group['lr'] for group in groups]
         self._decay = (args.decay_from, args.decay_factor)
-        self.bank_seed = args.seed if args.paired_banks else None
-        self.skip_singleton_pairs = args.skip_singleton_pairs
 
     def set_rates(self, update, total):
         """Count updates from zero. Keep each base rate through decay_from, then apply cosine decay toward
@@ -61,11 +59,9 @@ class TrainingStep:
         for param in self.parameters:
             dist.broadcast(param.data, 0)
 
-    def step(self, ps, problem, norm, world=1, update=0):
+    def step(self, ps, problem, norm, world=1):
         self._optimizer.zero_grad(set_to_none=True)
-        bank_rng = np.random.default_rng([self.bank_seed, update, problem]) if self.bank_seed is not None else None
-        result = ps.run(problem, ro_on=self.readout, grad=True, norm=norm, bank_rng=bank_rng,
-                        skip_singleton_pairs=self.skip_singleton_pairs)
+        result = ps.run(problem, ro_on=self.readout, grad=True, norm=norm)
         main_norm = self.apply_gradients(world, result)
         totals = result.centre_totals
         if totals is not None:
@@ -372,7 +368,7 @@ def run(args, encoder=None, data=None, tries=None, readout_state=None):
         problem = order.problem(update, rank)
         started = time.time()
         rate = step.set_rates(update, order.max_updates)
-        result, gm = step.step(ps, problem, order.norm, world, update)
+        result, gm = step.step(ps, problem, order.norm, world)
         if update == start:
             kernels.verify()
         if cuda:
@@ -410,7 +406,6 @@ def run(args, encoder=None, data=None, tries=None, readout_state=None):
 
 def parse_args(argv=None):
     ap = argparse.ArgumentParser()
-    ap.add_argument('mode', choices=['train'])
     ap.add_argument('cache')
     ap.add_argument('out')
     ap.add_argument('--readout0', default=None)
@@ -427,34 +422,19 @@ def parse_args(argv=None):
                         help='use the mismatch with the closest answer in the unseen logit')
     handle.add_argument('--peer-match', action='store_true',
                         help='use one minus the best peer-centred answer score in the unseen logit')
-    ap.add_argument('--paired-banks', action='store_true',
-                    help='fit self-prediction on matched present and absent peer banks')
-    ap.add_argument('--skip-singleton-pairs', action='store_true',
-                    help='with --paired-banks, use the full natural bank once if each matched bank has one reference')
     ap.add_argument('--keep-evals', action='store_true')
-    ap.add_argument('--future-horizon', type=int, choices=[512], default=0,
-                    help='replace eligible hard labels with peer weights from sibling cache_plain at this token offset')
-    ap.add_argument('--future-label', choices=['mean512'], default='single')
-    ap.add_argument('--future-keys', choices=['answer', 'ordinary', 'none'], default='answer',
-                    help='none removes the eligible answer label and logs the frozen-key forecast')
+    ap.add_argument('--later-state', choices=['answer', 'ordinary', 'none'],
+                    help='use the 512-token later-state target with these keys; none drops its loss')
     ap.add_argument('--extend', action='store_true')
-    ap.add_argument('--spr-boundary', choices=['one'], default='one')
-    ap.add_argument('--spr-beta', type=float, choices=[2.], default=2.)
     ap.add_argument('--ckpt-every', type=int, default=10)
     ap.add_argument('--seed', type=int, default=0)
     ap.add_argument('--tag', default='smoke')
     args = ap.parse_args(argv)
-    if not args.future_horizon and (args.future_label != 'single' or args.future_keys != 'answer'):
-        ap.error('nondefault --future-label and --future-keys choices require --future-horizon')
-    if args.future_horizon:
-        if args.future_label != 'mean512':
-            ap.error('later-state targets require --future-horizon 512 --future-label mean512')
-        if args.paired_banks:
-            ap.error('--future-horizon uses the cue reader with the natural peer bank')
-    if args.paired_banks and not args.peer_match:
-        ap.error('--paired-banks requires --peer-match')
-    if args.skip_singleton_pairs and not args.paired_banks:
-        ap.error('--skip-singleton-pairs requires --paired-banks')
+    args.spr_beta, args.spr_boundary = 2., 'one'
+    args.future_horizon = 512 if args.later_state else 0
+    args.future_label = 'mean512' if args.later_state else 'single'
+    args.future_keys = args.later_state or 'answer'
+    del args.later_state
     return args
 
 

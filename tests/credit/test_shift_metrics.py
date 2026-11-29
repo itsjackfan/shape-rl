@@ -18,7 +18,7 @@ def training_reader(shifted_reader):
 
 def test_training_logs_resume_and_extend(training_reader, tmp_path):
     data, encoder, tries, init = training_reader
-    base = ['train', 'cache', str(tmp_path), '--spr-beta', '2', '--spr-boundary', 'one']
+    base = ['cache', str(tmp_path)]
 
     def train(tag, updates, *flags):
         args = parse_args(base + ['--tag', tag, '--max-updates', str(updates), *flags])
