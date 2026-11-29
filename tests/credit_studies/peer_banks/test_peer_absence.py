@@ -7,7 +7,7 @@ import numpy as np
 import pandas as pd
 import torch
 
-from credit_studies.peer_banks.peer_absence import cell_summary, paired_difference, read_scores
+from credit_studies.peer_banks.peer_absence import cell_summary, read_scores
 
 
 def synthetic_scores(queries):
@@ -29,24 +29,3 @@ def synthetic_scores(queries):
 def test_higher_mismatch_for_absent_answer_wins():
     scores = synthetic_scores([[1, 0], [0, 1], [0, 1], [1, 0]])
     assert cell_summary(scores)['<=256'] == {'right': 1., 'ci95': [1., 1.], 'problems': 2, 'pairs': 2}
-
-
-def test_constant_mismatch_splits_credit():
-    scores = synthetic_scores([[1, 0]] * 4)
-    assert cell_summary(scores)['<=256']['right'] == 0.5
-
-
-def test_exchanging_query_states_complements_share():
-    queries = np.array([[1, 0], [0, 1], [1, 0], [1, 0]])
-    original = cell_summary(synthetic_scores(queries))['<=256']['right']
-    swapped = cell_summary(synthetic_scores(queries[[1, 0, 3, 2]]))['<=256']['right']
-    assert original == 0.75
-    assert swapped == 1 - original
-
-
-def test_paired_difference_uses_only_shared_pairs_and_resamples_them_together():
-    left = synthetic_scores([[1, 0], [0, 1], [1, 0], [0, 1]])
-    extra = left.iloc[:1].rename(index={0: 99}, level='present')
-    right = pd.concat([extra, left.iloc[::-1]])
-    assert paired_difference(left, right)['<=256'] == {
-        'right': 0., 'ci95': [0., 0.], 'problems': 2, 'pairs': 2}

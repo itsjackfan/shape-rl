@@ -97,12 +97,13 @@ class GridReader:
     with the prefix and reference statistics xmu, xsd, amu and asd.
     """
     def __init__(self, checkpoint, readout, device, flop_model):
-        from credit import kernels
+        from credit import check_reader_args, kernels
         from credit.encoder import CUE, Encoder, MODEL
         from shape_rl.flops import _no_zero3
         from transformers import AutoTokenizer
 
         saved = torch.load(checkpoint, map_location="cpu", weights_only=False, mmap=True)
+        check_reader_args(saved.get("args", {}))
         pin = kernels.fingerprint()
         if not kernels.FAST or saved["kernels"] != pin:
             raise ValueError(f"reader checkpoint requires {saved['kernels']}, loaded {pin}")
@@ -189,7 +190,7 @@ class GridReader:
         points, refs = [{} for _ in rows], []
         for j, (prompt, prefix, arg, _) in enumerate(rows):
             def offline(positions):
-                pairs = _state_pairs(self.encoder, prompt, prefix, positions, False, False, "cue")
+                pairs = _state_pairs(self.encoder, prompt, prefix, positions)
                 return [on for on, _ in pairs]
             grid = range(STEP, min(times[-1] + 1, len(prefix)), STEP)
             if j == i or arg is not None:

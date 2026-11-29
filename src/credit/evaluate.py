@@ -21,7 +21,7 @@ import pandas as pd
 import torch
 from scipy.stats import spearmanr
 
-from . import kernels
+from . import check_reader_args, kernels
 from .data import comp_points, score_points, tasks
 from .estimator import Readout, STEP, peer_cosines, peer_scores
 
@@ -99,6 +99,7 @@ def score(which, folder, readout0, ck, out_json):
     summary to OUT_JSON and one value per method or NaN per (try ID, token position) to the sibling .values.npz."""
     readout = torch.load(readout0, weights_only=False)
     checkpoint = torch.load(ck, weights_only=False, map_location="cpu")
+    check_reader_args(checkpoint.get("args", {}))
     shards = [np.load(path, allow_pickle=True) for _, path in _shards(folder, which)]
     computed_with = {str(z["kernels"]) if "kernels" in z.files else "unrecorded" for z in shards}
     if len(computed_with) > 1:
@@ -281,11 +282,7 @@ def _value(centered_AD, x_D, categories_A, grades_A, t, q_Q, unm, handle=None, a
 
     unseen = None
     if handle is not None:
-        if handle.get("kind") == "match":
-            feature = _mismatch(*absolute, categories_A, cands, handle)
-        else:
-            direction_D = np.asarray(handle["direction"], np.float32)
-            feature = float(x_D @ direction_D / (np.linalg.norm(x_D) * np.linalg.norm(direction_D) + 1e-9))
+        feature = _mismatch(*absolute, categories_A, cands, handle)
         unseen = (np.asarray(handle["unseen"]), feature)
     logits_C = Readout.numpy_logits(q_Q, scores_C, count_C, u, unseen)
     probability_C = np.exp(logits_C - logits_C.max())
@@ -505,28 +502,26 @@ def _extract_tasks(which, problems, limit):
     return points, references
 
 
-def _state_pairs(encoder, prompt, response, positions, stream, stream_prompt, cue_mode):
+def _state_pairs(encoder, prompt, response, positions):
     """Yield (adapted, adapter off) cue states in position order. Both reads advance through identical token
     slices. A request for only the final reference reads the response up to that position in one slice."""
-    off = encoder.extend(prompt, None)
-    on = encoder.extend(prompt, None, stream=stream_prompt) if stream else off
+    cache = encoder.extend(prompt, None)
     previous = 0
     for t in positions:
         if t > previous:
             tokens = response[previous:t]
-            off = encoder.extend(tokens, off)
-            on = encoder.extend(tokens, on, stream=True) if stream else off
+            cache = encoder.extend(tokens, cache)
             previous = t
-        adapted_D = encoder.branch(on, adapter=cue_mode).cpu().numpy()
-        released_D = encoder.branch(off, adapter="off").cpu().numpy()
+        adapted_D = encoder.branch(cache, adapter="cue").cpu().numpy()
+        released_D = encoder.branch(cache, adapter="off").cpu().numpy()
         yield adapted_D, released_D
 
 
-def _extract_rows(encoder, requests, placements, references):
+def _extract_rows(encoder, requests, references):
     keys, adapted, released = [], [], []
     for task in requests:
         positions = [task.position] if references else task.positions
-        pairs = _state_pairs(encoder, task.prompt_ids, task.response_ids, positions, *placements)
+        pairs = _state_pairs(encoder, task.prompt_ids, task.response_ids, positions)
         for position, (on_D, off_D) in zip(positions, pairs):
             keys.append(task.key if references else (str(task.key), position))
             adapted.append(on_D)
@@ -557,6 +552,8 @@ def extract(which, checkpoint, folder, problems=None, limit=None, precision="bfl
     stale = [path for rank, path in _shards(folder, which) if rank >= count]
     if stale:
         raise FileExistsError(f"{folder} holds {len(stale)} {which} shards of a run with more than {count} ranks")
+    saved = torch.load(checkpoint, weights_only=False, map_location="cpu")
+    check_reader_args(saved.get("args", {}))
     local = int(os.environ.get("LOCAL_RANK", "0")) % torch.cuda.device_count()
     torch.cuda.set_device(local)
     distributed = count > 1
@@ -565,24 +562,18 @@ def extract(which, checkpoint, folder, problems=None, limit=None, precision="bfl
     rank, world = (dist.get_rank(), dist.get_world_size()) if distributed else (0, 1)
     start = time.monotonic()
 
-    saved = torch.load(checkpoint, weights_only=False, map_location="cpu")
-    recipe = saved.get("args", {})
-    stream = saved.get("stream") is not None
     r = saved["lora"][0][0].shape[0]
-    stream_rank = saved["stream"][0][0].shape[0] if stream else r
-    encoder = Encoder(r=r, alpha=r, stream_rank=stream_rank, stream=stream, dev=f"cuda:{local}")
+    encoder = Encoder(r=r, alpha=r, dev=f"cuda:{local}")
     encoder.load_state_dict(saved)
     del saved
     if precision == "float32":
         # Casting after loading preserves the stored weight values for the precision comparison.
         encoder.model.float()
-    placements = (stream, stream and bool(recipe.get("stream_prompt", 1)),
-                  "both" if stream and recipe.get("stream_cue", 0) else "cue")
     if limit is None and os.environ.get("EVAL_LIMIT"):
         limit = int(os.environ["EVAL_LIMIT"])
     pts, refs = _extract_tasks(which, problems, limit)
-    keys, on, off = _extract_rows(encoder, pts[rank::world], placements, False)
-    anchors, aon, aoff = _extract_rows(encoder, refs[rank::world], placements, True)
+    keys, on, off = _extract_rows(encoder, pts[rank::world], False)
+    anchors, aon, aoff = _extract_rows(encoder, refs[rank::world], True)
 
     width = encoder.model.config.get_text_config().hidden_size
     def matrix(rows):

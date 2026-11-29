@@ -1,8 +1,6 @@
 """Test forecasts of a later hidden state from a prefix (a response cut at a token position) and the intervening text.
 
 N windows, B batch rows, T tokens, L saved layer summaries, D hidden features, Z encoded features."""
-import json
-
 import numpy as np
 import pandas as pd
 import pytest
@@ -11,8 +9,7 @@ from torch import nn
 
 from credit_studies.next_state import chunk_states
 from credit_studies.next_state.encode import export
-from credit_studies.next_state.train import Forecast, Forecasts, checking_errors, load_rows, train
-from credit_studies.spr.cat_train import build
+from credit_studies.next_state.train import Forecast, load_rows, train
 
 
 def test_shard_joins_response_tokens_and_both_states(tmp_path, monkeypatch):
@@ -74,70 +71,6 @@ def test_shard_joins_response_tokens_and_both_states(tmp_path, monkeypatch):
         np.testing.assert_array_equal(saved['text_mean_l32'][:, 0], np.float16([-511.5, -2511.5, -4511.5]))
 
 
-@pytest.mark.parametrize(('arm', 'ignored'), [('text_only', 'prefix'), ('zero_text', 'text')])
-def test_forecast_and_gradients_ignore_excluded_input(arm, ignored):
-    models = Forecasts(Forecast(D=3), torch.randn(3), torch.ones(3))
-    prefix_BD, text_BD = torch.randn(2, 5, 3)
-    model = models[arm]
-
-    def forecast_and_gradient(prefix_BD, text_BD):
-        prediction_BD = models(prefix_BD, text_BD)[arm]
-        gradients = torch.autograd.grad(prediction_BD.square().mean(), model.parameters())
-        return (prediction_BD, *gradients)
-
-    expected = forecast_and_gradient(prefix_BD, text_BD)
-    poison_BD = torch.full_like(prefix_BD, torch.nan)
-    inputs = (poison_BD, text_BD) if ignored == 'prefix' else (prefix_BD, poison_BD)
-    actual = forecast_and_gradient(*inputs)
-    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-
-
-def test_value_loader_reproduces_prefix_features(tmp_path):
-    width = 2560
-    initial = Forecast(D=width)
-    prefix_BD, text_BD = torch.randn(2, 3, width)
-    mu_D, sd_D = torch.randn(width), torch.rand(width) + 0.1
-    models = Forecasts(initial, mu_D, sd_D)
-
-    def check_saved(name, model):
-        model.save_encoder(tmp_path, name, initial)
-        ck = torch.load(tmp_path / f'model_{name}.pt', weights_only=False)
-        assert ck['layer'] == 16 and ck['random'] == (name == 'random') and ck['kind'] == 'spr'
-        net = build(ck, width)
-        net.load_state_dict(ck['state'])
-        loaded_BZ = net.f(torch.tensor((prefix_BD.numpy() - ck['mu']) / ck['sd']))
-        torch.testing.assert_close(loaded_BZ, model.encode(prefix_BD))
-
-    joint = models(prefix_BD, torch.zeros_like(text_BD))
-    torch.testing.assert_close(joint['text'], joint['zero_text'])
-    check_saved('random', models['text'])
-
-    predictions = models(prefix_BD, text_BD)
-    sum(v.square().mean() for v in predictions.values()).backward()
-    torch.optim.Adam(models.parameters()).step()
-    # The two encoders start with identical weights. Only one receives the intervening text during training.
-    assert not torch.equal(models['text'].encode(prefix_BD), models['zero_text'].encode(prefix_BD))
-    for name in ('text', 'zero_text'):
-        check_saved(name, models[name])
-
-
-def test_forecast_and_references_score_the_same_rows():
-    later_ND = torch.arange(514, dtype=torch.float32)[:, None] / 100
-    prefix_ND = later_ND.square()
-    text_ND = -prefix_ND
-    checking_N = torch.arange(1, 514, 2)
-
-    def copy_text(prefix_BD, text_BD):
-        return {'text_only': text_BD}
-
-    mean_D = later_ND[::2].mean(0)
-    errors = checking_errors(copy_text, (prefix_ND, text_ND, later_ND), checking_N, mean_D)
-    target_ND = later_ND[1::2]
-    for name, prediction in [('text_only', text_ND[1::2]), ('current_state', prefix_ND[1::2]),
-                             ('training_mean', mean_D)]:
-        np.testing.assert_allclose(errors[f'{name}_check_mse'], (prediction - target_ND).square().mean(), rtol=1e-6)
-
-
 @pytest.fixture(scope='module')
 def fitted(tmp_path_factory):
     folder = tmp_path_factory.mktemp('fit')
@@ -147,26 +80,6 @@ def fitted(tmp_path_factory):
     prefix_ND[~train_N, 1] += 30
     train((prefix_ND, text_ND, later_ND, train_N), folder)
     return folder, prefix_ND[train_N], later_ND[train_N].mean(0), later_ND[~train_N]
-
-
-def test_log_counts_each_update_and_selects_each_encoder(fitted):
-    folder, _, mean_D, held_ND = fitted
-    records = [json.loads(line) for line in (folder / 'losses.jsonl').read_text().splitlines()]
-    updates = [r for r in records if 'batch' in r]
-    # Alternating 514 windows gives 257 training rows and 257 checking rows. Each training pass ends with one row.
-    assert [r['rows'] for r in updates] == [256, 1] * 10
-    checks = [r for r in records if 'current_state_check_mse' in r]
-    assert [r['rows'] for r in checks] == [257] * 10
-    for row in checks:
-        np.testing.assert_allclose(row['training_mean_check_mse'], (held_ND - mean_D).square().mean(), rtol=1e-6)
-    for name in ('text', 'zero_text', 'text_only'):
-        assert all(np.isfinite(r[f'{name}_train_mse']) for r in updates)
-        assert all(np.isfinite(r[f'{name}_check_mse']) for r in checks)
-    for name in ('text', 'zero_text'):
-        best = min(checks, key=lambda r: r[f'{name}_check_mse'])
-        selected = next(r for r in records if r.get('encoder') == name)
-        assert selected['selected_pass'] == best['pass']
-        assert selected['selected_check_mse'] == best[f'{name}_check_mse']
 
 
 def test_development_archives_align_points_and_use_training_statistics(fitted):

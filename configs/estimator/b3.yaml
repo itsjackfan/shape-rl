@@ -1,6 +1,0 @@
-defaults: [_head, _self_]
-# Fit a one-hidden-layer value readout on standardized frozen states before and after candidate tokens.
-# Each state targets its finished draws' success rate and has weight equal to their count.
-kind: mlp
-hidden: 512
-head: {lr: 1.0e-3}

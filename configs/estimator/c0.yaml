@@ -1,5 +1,0 @@
-defaults: [_head, _self_]
-# Pair adjacent recorded states of a response and use states from other prompts as negatives.
-# Fit a linear predictor of success on the resulting projection.
-kind: contrastive
-loss: trajectory

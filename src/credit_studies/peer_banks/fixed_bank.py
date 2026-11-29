@@ -140,7 +140,7 @@ def main():
     report = {}
     for name, _, source in specs:
         states, mode, q_Q, handle = open_read(source, readout0)
-        assert handle is None or handle.get('kind') == 'match', 'the direction handle is not read here'
+        assert handle is None or handle.get('kind') == 'match', 'expected a match readout handle'
         outcomes = read_outcomes(points, meta, states, mode, q_Q, readout0, handle)
         rng = np.random.default_rng(0)
         report[name] = {f'{test} | {label}': summary(outcomes[test, label], rng)

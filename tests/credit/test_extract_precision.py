@@ -4,7 +4,6 @@ from collections import OrderedDict
 from types import SimpleNamespace
 
 import numpy as np
-import pytest
 import torch
 from torch import nn
 
@@ -50,7 +49,8 @@ def test_forward_precision_in_saved_cues(tmp_path, monkeypatch):
     # Adding delta to 1 rounds back to 1 in bfloat16. Rounding delta itself also discards its low bit.
     delta = 2**-10 + 2**-19
     checkpoint = tmp_path / "reader.pt"
-    torch.save({"lora": [(torch.ones(1, 1), torch.tensor([[delta]]))]}, checkpoint)
+    torch.save({"lora": [(torch.ones(1, 1), torch.tensor([[delta]]))], "stream": None, "aux": None,
+                "handle": None, "args": {"stream": False, "stream_rank": 16, "stream_prompt": 1}}, checkpoint)
     for name, flags in [("default", []), ("bfloat16", ["--precision", "bfloat16"]),
                         ("float32", ["--precision", "float32"])]:
         path = evaluate.main(["extract", "old", str(checkpoint), str(tmp_path / name), *flags])
@@ -62,19 +62,3 @@ def test_forward_precision_in_saved_cues(tmp_path, monkeypatch):
                 adapted = key in ("on", "aon")
                 expected = 1 + delta if adapted and precision == "float32" else 1
                 np.testing.assert_array_equal(states[key], [[expected]])
-
-
-def test_float32_refuses_pinned_kernels(monkeypatch):
-    monkeypatch.setattr(evaluate.kernels, "FAST", True)
-    with pytest.raises(ValueError, match="FLA_DIR"):
-        evaluate.main(["extract", "old", "unused.pt", "unused", "--precision", "float32"])
-
-
-def test_score_refuses_mixed_forward_precisions(tmp_path):
-    checkpoint = tmp_path / "reader.pt"
-    torch.save({}, checkpoint)
-    # Scoring treats a shard with no precision field as bfloat16.
-    np.savez(tmp_path / "states_old_0.npz", kernels="torch")
-    np.savez(tmp_path / "states_old_1.npz", kernels="torch", precision="float32")
-    with pytest.raises(ValueError, match="different precisions"):
-        evaluate.score("old", tmp_path, checkpoint, checkpoint, tmp_path / "score.json")

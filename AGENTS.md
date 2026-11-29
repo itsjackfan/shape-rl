@@ -10,33 +10,37 @@ Built on TRL `GRPOTrainer` (pinned dependency, subclassed — not vendored). Run
 configs/              Hydra. train.yaml, eval.yaml share base.yaml
   model/              one yaml per model (path for from_pretrained)
   objective/          estimator (_target_ or null = TRL built-in), rewards, dynamic_sampling + trl: GRPOConfig kwargs
-                      (_base.yaml shared; grpo, dr_grpo, dapo, noop; hvalue = value head on the contrastive projection, hkmeans = k-means clusters on it (the proposal's
-                      clustering estimator), hcritic = MLP critic, hcluster = GiGPO/BiPACE-style raw-state groups)
+                      (_base.yaml shared by grpo, dr_grpo, dapo, noop, step_credit and sampled_credit)
   lm_eval/            local lm-eval tasks (math500: minerva_math500 without its antlr4 4.11 check)
   data/train/         one yaml per train set (_target_ loader); enable via data/train=[a,b]
   data/eval/          one yaml per benchmark: lm-eval task, suite, primary metric
-  rollout/, estimator/  offline dataset settings; one yaml per offline estimator (B0-B3, C0-C3; _head.yaml shared)
+  rollout/            counterfactual rollout dataset settings
 src/shape_rl/
   paths.py            exp = git branch; run dir; never-overwrite; run guard
   tracking.py         the only WandB interface; fixed metric namespaces
   data.py             train loaders -> {prompt, answer, suite}; prompt_id and split_of (problem identity and split)
   rewards.py          grade (last \boxed of a finished response) + Correctness (RL reward = grade; truncated = 0)
-  advantage.py        AdvantageEstimator base (observe hidden states, forward -> (n,) or (n, T)); one subclass per ablation
-  trainer.py          ShapeTrainer(GRPOTrainer): estimator + hidden-state hook, DAPO dynamic sampling, FLOP count/budget, per-suite metrics
+  advantage.py        AdvantageEstimator base (forward -> (n,) or (n, T)); one subclass per ablation
+  trainer.py          ShapeTrainer(GRPOTrainer): estimator, DAPO dynamic sampling, FLOP count/budget, per-suite metrics
   flops.py            model FLOPs of the training process (the compute-matching axis)
   train.py, evaluate.py  Hydra entrypoints (RL, lm-eval)
-  offline estimator study (Hydra entrypoints rollout, encode, ssl):
   rollout.py          counterfactual rollouts (vLLM): traces -> branch points -> MC labels of V(s_t), Q(s_t, a)
-  hidden.py, encode.py  last-layer states at the branch points
-  ssl.py              offline estimators (heads exported for RL, C3 included); contrastive.py C0-C2 projections; ssl_metrics.py metrics, ceilings
+  hidden.py           last-layer states at selected token positions
 src/credit/           step-wise credit from answer geometry (ssl-diag): data.py tries, points, references; _cache.py functional
-                      cache layers; encoder.py frozen model, cue and state-stream adapters, exact two-sweep backward; estimator.py
+                      cache layers; encoder.py frozen model and cue adapter; estimator.py
                       readout, losses, self-prediction target; train.py one loop for every arm; evaluate.py extract, score, pair;
-                      checks.py gradient, profile, memory and precision diagnostics; kernels.py fast-kernel settings fixed
+                      reader.py online reader for the policy trainer; kernels.py fast-kernel settings fixed
                       by kernel_table/ (chosen by agreement with float32), verified before every save, fingerprint in outputs
+src/credit_studies/   studies on saved tries, one folder per question; README.md lists every file. Run a program as
+                      python -m credit_studies.<folder>.<module>. yardstick.py ranking rules; band_table.py table of readers;
+                      spr/ self-predictive trainer and value test; next_state/ later-state learner; span_change/ span-change head;
+                      peer_readout/, own_ending/, peer_banks/ readout studies; policy_replay/ policy pilot scoring;
+                      intermediate_target/ window-mean cache; reader_checks/ checks that a change left results unchanged
 cluster/              launch.py (log gate, queue choice, sbatch), run.sbatch, zero3.yaml, setup.sh, hooks/post-commit
-tests/                shape + smoke tests (mocked hub/lm-eval; `-m slow` runs a tiny real GRPO step)
-scripts/tmp_<exp>/    one-off scripts; delete once results are documented (ask first)
+tests/                shape + smoke tests in shape_rl/, credit/, credit_studies/<folder>/ (mocked hub/lm-eval; `-m slow` runs
+                      a tiny real GRPO step); credit/test_training_exact.py fixes exact results of short training runs
+scripts/tmp_<exp>/    job wrappers (py.sbatch, cpu.sbatch) and flat programs; README.md lists every file. In tmp_ssl-diag the
+                      corpus and early-credit dataset programs stay flat under their names: corpus_runbook.md copies them by path
 ```
 
 ## Idioms
@@ -51,7 +55,7 @@ scripts/tmp_<exp>/    one-off scripts; delete once results are documented (ask f
 - Tensor dims: Shazeer suffixes (`rewards_N`, `x_BLD`) with a one-docstring legend at the top of each file. Prefer einsum/einops.
 - Hot-swap by config, not flags: new estimator = subclass in `advantage.py` + `configs/objective/<name>.yaml`; new train set = function in `data.py` + `configs/data/train/<name>.yaml`; new benchmark = `configs/data/eval/<name>.yaml`; new model = `configs/model/<name>.yaml`.
 - All metrics go through `tracking.py`. Namespaces: `train/*`, `test/*`, `optim/*`, `progress/*`, `perf/*`, `policy/*` (ablation-specific). Don't invent new top-level namespaces.
-- Tests: shape + smoke, plus exhaustive/property checks of pure functions (`tests/test_properties.py`). `uv run pytest -m "not slow"` before handing over any change; `uv run pytest` for trainer changes.
+- Tests: shape + smoke only. `uv run pytest -m "not slow"` before handing over any change; `uv run pytest` for trainer changes.
 
 ## Experiments
 `<exp>` = short descriptive name of the hypothesis. One change per ablation.

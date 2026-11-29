@@ -1,7 +1,5 @@
 """Compare the training order and loss divisor with a reference implementation on the full and half training pools.
-For two seeds, check the default problem at every rank of 1,800 four-rank updates. A mixed-length pass must keep
-each problem's multiplicity, including in a partial final pass. Loss power one uses the default divisor. Power zero
-uses the problem's number of loss points.
+For two seeds, check the selected problem at every rank of 1,800 four-rank updates.
 
 Usage: python -m credit_studies.reader_checks.order_check OLD_SRC OUT_JSON
 OLD_SRC supplies the reference training module. The sibling .reference.json stores its schedules and normalizations.
@@ -12,7 +10,6 @@ import json
 import os
 import subprocess
 import sys
-from collections import Counter
 from pathlib import Path
 
 import numpy as np
@@ -24,8 +21,8 @@ WORLD, UPDATES = 4, 1800
 CASES = [(seed, fraction) for seed in (1, 2) for fraction in (1., .5)]
 
 
-def arguments(seed, fraction, extra=()):
-    argv = ['train', 'cache', 'out', '--seed', str(seed), '--max-updates', str(UPDATES), '--train-fraction', str(fraction), *extra]
+def arguments(seed, fraction):
+    argv = ['train', 'cache', 'out', '--seed', str(seed), '--max-updates', str(UPDATES), '--train-fraction', str(fraction)]
     return parser().parse_args(argv)
 
 
@@ -58,19 +55,10 @@ def main():
         default = _Order(data, arguments(seed, fraction), WORLD)
         assert schedule(default) == plain, 'the default schedule changed'
         assert default.per_pass == before['per_pass']
-        assert all(default.divisor(p) == before['norm'] for update in plain[:50] for p in update), 'the default divisor changed'
+        assert default.norm == before['norm'], 'the default divisor changed'
 
-        mixed = schedule(_Order(data, arguments(seed, fraction, ['--mixed-lengths']), WORLD))
-        for start in range(0, UPDATES, default.per_pass):
-            end = start + default.per_pass
-            same = Counter(p for u in plain[start:end] for p in u) == Counter(p for u in mixed[start:end] for p in u)
-            assert same, f'the pass that starts at update {start} holds other problems'
-        one = _Order(data, arguments(seed, fraction, ['--loss-power', '1']), WORLD)
-        zero = _Order(data, arguments(seed, fraction, ['--loss-power', '0']), WORLD)
-        assert all(one.divisor(p) == before['norm'] for p in plain[0])
-        assert all(np.isclose(zero.divisor(p), points[p]) for p in plain[0])
-        spread = {name: [int(np.percentile([sum(points[p] for p in u) for u in rows[:900]], q)) for q in (0, 10, 50, 90, 100)]
-                  for name, rows in (('default', plain), ('mixed', mixed))}
+        counts = [sum(points[p] for p in update) for update in plain[:900]]
+        spread = {'default': [int(np.percentile(counts, q)) for q in (0, 10, 50, 90, 100)]}
         report[f'seed {seed}, fraction {fraction}'] = {
             'updates per pass': default.per_pass,
             'loss points per update in the first 900 (min, 10%, median, 90%, max)': spread}

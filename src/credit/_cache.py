@@ -63,19 +63,14 @@ def _copy_layer(layer):
     return result
 
 
-def rebuild(final, snap, dev=None, leaves=None):
-    """Restore a snapshot using slices of the final attention cache. If requested, collect recurrent gradient leaves."""
+def rebuild(final, snap, dev=None):
+    """Restore a snapshot using slices of the final attention cache."""
     layers = []
-    for k, (layer, saved) in enumerate(zip(final.layers, snap)):
+    for layer, saved in zip(final.layers, snap):
         result = _copy_layer(layer)
         if saved[0] == 'lin':
             result.conv_states = {i: v.to(dev, non_blocking=True) for i, v in saved[1].items()}
             result.recurrent_states = {i: v.to(dev, non_blocking=True) for i, v in saved[2].items()}
-            if leaves is not None:
-                cv = result.conv_states[0].detach().requires_grad_()
-                rc = result.recurrent_states[0].detach().requires_grad_()
-                result.conv_states, result.recurrent_states = {0: cv}, {0: rc}
-                leaves.append((k, cv, rc))
         else:
             result.keys = layer.keys[..., :saved[1], :]
             result.values = layer.values[..., :saved[1], :]
@@ -83,7 +78,7 @@ def rebuild(final, snap, dev=None, leaves=None):
     return Cache(layers=layers)
 
 
-def batch(items, dev, leaves=None):
+def batch(items, dev):
     """Left-pad attention caches for a batch of branches. Return the cache, original lengths and padded length."""
     template = items[0][0]
     att = next(k for k, layer in enumerate(template.layers) if isinstance(layer, DynamicLayer))
@@ -94,15 +89,12 @@ def batch(items, dev, leaves=None):
         result = _copy_layer(layer)
         if isinstance(layer, LinearAttentionLayer):
             convs, recs = [], []
-            for n, (final, saved) in enumerate(items):
+            for final, saved in items:
                 if saved is None:
                     cv, rc = final.layers[k].conv_states[0], final.layers[k].recurrent_states[0]
                 else:
                     cv = saved[k][1][0].to(dev, non_blocking=True)
                     rc = saved[k][2][0].to(dev, non_blocking=True)
-                    if leaves is not None:
-                        cv, rc = cv.detach().requires_grad_(), rc.detach().requires_grad_()
-                        leaves[n].append((k, cv, rc))
                 convs.append(cv)
                 recs.append(rc)
             result.conv_states, result.recurrent_states = {0: torch.cat(convs)}, {0: torch.cat(recs)}
@@ -115,25 +107,3 @@ def batch(items, dev, leaves=None):
             result.keys, result.values = keys, values
         layers.append(result)
     return Cache(layers=layers), lengths, maximum
-
-
-def leafify(final):
-    """Detach the final cache for backpropagation and return float32 buffers that accumulate attention gradients."""
-    buffers = {}
-    for k, layer in enumerate(final.layers):
-        if isinstance(layer, LinearAttentionLayer):
-            layer.conv_states[0] = layer.conv_states[0].detach().requires_grad_()
-            layer.recurrent_states[0] = layer.recurrent_states[0].detach().requires_grad_()
-        else:
-            pair = []
-            for name in ('keys', 'values'):
-                value = getattr(layer, name).detach().requires_grad_()
-                buffer = torch.zeros(value.shape, dtype=torch.float32, device=value.device)
-                def accumulate(tensor, buffer=buffer):
-                    buffer.add_(tensor.grad)
-                    tensor.grad = None
-                value.register_post_accumulate_grad_hook(accumulate)
-                setattr(layer, name, value)
-                pair.append(buffer)
-            buffers[k] = tuple(pair)
-    return buffers

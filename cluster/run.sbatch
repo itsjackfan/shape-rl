@@ -100,6 +100,9 @@ if [ "$entry" = train ]; then
 elif [ "$entry" = eval ]; then
   uv run "${uv_opts[@]}" python -m shape_rl.evaluate eval.backend=vllm \
     "eval.backend_args='tensor_parallel_size=$N,gpu_memory_utilization=0.85'" "$@"
-else  # rollout | encode | ssl: one GPU (ssl may run with --gpus 0), one shard
-  uv run "${uv_opts[@]}" python -m "shape_rl.$entry" "$@"
+elif [ "$entry" = rollout ]; then
+  uv run "${uv_opts[@]}" python -m shape_rl.rollout "$@"
+else
+  echo "Unknown job kind: $entry" >&2
+  exit 1
 fi

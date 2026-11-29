@@ -31,7 +31,7 @@ import numpy as np
 import pandas as pd
 import torch
 
-from credit import evaluate
+from credit import check_reader_args, evaluate
 from credit.data import A_ROOT, score_points
 from credit.estimator import Readout
 from credit_studies.peer_readout.peer_reference_read import load_states
@@ -44,7 +44,7 @@ FIELDS = ('value', 'value without the unseen slot', 'unseen probability', 'targe
 
 def forecast(centered_AD, x_D, categories_A, grades_A, t, q_Q, unm, own, handle=None, absolute=None):
     """Return FIELDS in order. Value is the sum of category probabilities times mean grades, including the unseen grade.
-    The unseen logit can also use a learned direction or the mismatch between uncentred states.
+    The unseen logit can also use the mismatch between uncentred states.
     """
     cosine_A = (centered_AD @ x_D) / (np.linalg.norm(centered_AD, axis=1) * np.linalg.norm(x_D) + 1e-9)
     cands = sorted(set(categories_A))
@@ -52,11 +52,8 @@ def forecast(centered_AD, x_D, categories_A, grades_A, t, q_Q, unm, own, handle=
     count_C = np.array([(categories_A == c).sum() for c in cands], float)
     grade_C = np.array([grades_A[categories_A == c].mean() for c in cands])
     unseen = None
-    if handle is not None and handle.get('kind') == 'match':
+    if handle is not None:
         unseen = (np.asarray(handle['unseen']), evaluate._mismatch(*absolute, categories_A, cands, handle))
-    elif handle is not None:
-        direction_D = np.asarray(handle['direction'], np.float32)
-        unseen = (np.asarray(handle['unseen']), float(x_D @ direction_D / (np.linalg.norm(x_D) * np.linalg.norm(direction_D) + 1e-9)))
     logits_C = Readout.numpy_logits(q_Q, scores_C, count_C, np.log1p(t / 256), unseen)
     probability_C = np.exp(logits_C - logits_C.max())
     probability_C /= probability_C.sum()
@@ -126,6 +123,7 @@ def open_read(source, readout0):
     if checkpoint == 'off':
         return states, 'off', np.asarray(readout0['params'], float), None
     saved = torch.load(checkpoint, weights_only=False, map_location='cpu')
+    check_reader_args(saved.get('args', {}))
     return states, 'on', saved['readout'].double().numpy(), saved.get('handle')
 
 

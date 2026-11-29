@@ -3,7 +3,7 @@ Each try is one sampled response to a prompt. Consecutive groups of G tries shar
 Process p owns rows [p*n, (p+1)*n), so a group can straddle two processes.
 
 N global tries, n local tries, G tries per prompt, F reward functions, P prompt width, T completion width,
-D hidden features, R generation rounds."""
+R generation rounds."""
 import json
 import os
 import time
@@ -14,11 +14,9 @@ from accelerate.utils import gather_object
 from transformers import TrainerCallback
 from transformers.trainer_utils import PREFIX_CHECKPOINT_DIR
 from trl import GRPOTrainer
-from trl.models.utils import disable_gradient_checkpointing
 
 from shape_rl.diagnostics import LayerStats, OptimStats, adv_profile
 from shape_rl.flops import FlopModel
-from shape_rl.hidden import final_norm
 from shape_rl.rewards import FirstBoxCorrectness
 
 STATE_FILE = "shape_state.pt"  # Written last to mark a complete checkpoint.
@@ -136,13 +134,13 @@ class OptimDiag(TrainerCallback):
 
 
 class ShapeTrainer(GRPOTrainer):
-    """Collect rewards and optional hidden states during scoring, then compute advantages for the local rows.
+    """Collect rewards during scoring, then compute advantages for the local rows.
     Each generation round collects global rewards and local generated lengths. The first eligible policy scoring
-    call collects layer diagnostics. The state hook returns estimator observations in local row order.
+    call collects layer diagnostics.
     Charge generation and scoring for all refill rounds, including discarded groups. Charge training only for
     the selected batch. Evaluation draws do not advance the training FLOP count.
     At a checkpoint, flops.json gives the token count, optimizer step and cumulative FLOPs for evaluation.
-    shape_state.pt restores the estimator, total FLOPs and last crossed save interval after a restart."""
+    shape_state.pt restores total FLOPs and the last crossed save interval after a restart."""
 
     def __init__(self, *args, estimator=None, dynamic_sampling=None, budget=None, diag=None, **kwargs):
         super().__init__(*args, **kwargs)
@@ -154,7 +152,7 @@ class ShapeTrainer(GRPOTrainer):
         self.flop_model = FlopModel(self.accelerator.unwrap_model(self.model).config._name_or_path)
         self.flops_total, self.flops_saved_mark, self._flops_local = 0.0, 0, 0.0
         self._update_weight_rows = []
-        self._capture, self._scoring, self._n_scoring = None, False, 0
+        self._scoring, self._n_scoring = False, 0
 
         budget = budget or {}
         self.sampled_credit = getattr(estimator, "samples_policy", False)
@@ -188,36 +186,19 @@ class ShapeTrainer(GRPOTrainer):
     ):
         if self._scoring:
             self._n_scoring += 1
-        own = self._scoring and model is self.model
-        capture, layer_stats = own and self._capture is not None, own and self._repr_pending
-        if not (capture or layer_stats):
+        if not (self._scoring and model is self.model and self._repr_pending):
             return super()._get_per_token_logps_and_entropies(
                 model, input_ids, attention_mask, logits_to_keep, batch_size, **kw
             )
-        # The hook sees consecutive sub-batches. The state before a completion token predicts that token.
-        P, rows, handles = input_ids.shape[1] - logits_to_keep, [0], []
-
-        def hook(module, args, out):
-            b = out.shape[0]
-            r = slice(rows[0], rows[0] + b)
-            self._capture.append(self.estimator.observe(out[:, P - 1:P - 1 + logits_to_keep].detach(),
-                                                        attention_mask[r, P:], input_ids[r, P:]))
-            rows[0] += b
-
-        if capture:
-            handles.append(final_norm(self.accelerator.unwrap_model(self.model)).register_forward_hook(hook))
-        if layer_stats:
-            handles += self._layer_stats.attach(attention_mask, P)
-            self._repr_pending, self._repr_collect = False, True
+        handles = self._layer_stats.attach(attention_mask, input_ids.shape[1] - logits_to_keep)
+        self._repr_pending, self._repr_collect = False, True
         try:
-            res = super()._get_per_token_logps_and_entropies(
+            return super()._get_per_token_logps_and_entropies(
                 model, input_ids, attention_mask, logits_to_keep, batch_size, **kw
             )
         finally:
             for h in handles:
                 h.remove()
-        assert not capture or rows[0] == len(input_ids), (rows[0], len(input_ids))
-        return res
 
     def _generate(self, prompts):
         start = time.perf_counter()
@@ -301,8 +282,7 @@ class ShapeTrainer(GRPOTrainer):
     def _score_round(self, inputs):
         """Return the local generation batch, global weighted rewards and global correctness scores for one sampling
         round."""
-        needs = self.estimator is not None and self.estimator.needs_states
-        self._capture, self._scoring, self._n_scoring = ([] if needs else None), True, 0
+        self._scoring, self._n_scoring = True, 0
         every = self.diag.get("repr_every")
         self._repr_pending = (
             bool(every) and self.model.training
@@ -311,14 +291,6 @@ class ShapeTrainer(GRPOTrainer):
         )
         try:
             out = super()._generate_and_score_completions(inputs)
-            if needs and not self._capture:  # Scoring can skip the policy forward that supplies the states.
-                ids = torch.cat([out["prompt_ids"], out["completion_ids"]], 1)
-                mask = torch.cat([out["prompt_mask"], out["completion_mask"]], 1)
-                with torch.no_grad(), disable_gradient_checkpointing(
-                    self.model, self.args.gradient_checkpointing_kwargs
-                ):
-                    self._get_per_token_logps_and_entropies(self.model, ids, mask, out["completion_ids"].shape[1],
-                                                            batch_size=self.args.per_device_train_batch_size)
         finally:
             self._scoring = False
         # Generated tokens still cost compute when excluded from the loss.
@@ -441,8 +413,7 @@ class ShapeTrainer(GRPOTrainer):
         """Return one advantage per local try or token and record the token mean for each try in the completion log."""
         G = self.num_generations if mode == "train" else self.num_generations_eval
         n, p = len(out["advantages"]), self.accelerator.process_index
-        obs = {k: torch.cat([c[k] for c in self._capture]) for k in self._capture[0]} if self._capture else {}
-        self._capture = None
+        obs = {}
         if getattr(self.estimator, "needs_rollouts", False):
             obs = {k: out[k] for k in ("prompt_ids", "prompt_mask", "completion_ids")}
             obs.update(completion_mask=out["completion_mask"] * out["tool_mask"], plain=out["advantages"],
@@ -539,7 +510,7 @@ class ShapeTrainer(GRPOTrainer):
         if self.args.should_save:
             d = os.path.join(self._get_output_dir(trial=trial), f"{PREFIX_CHECKPOINT_DIR}-{self.state.global_step}")
             state = {"flops_total": self.flops_total, "flops_saved_mark": self.flops_saved_mark,
-                     "estimator": None if self.estimator is None else self.estimator.extra_state()}
+                     "estimator": None if self.estimator is None else {}}
             with open(os.path.join(d, "flops.json"), "w") as f:
                 json.dump({"flops": self.flops_total, "num_tokens": self.state.num_input_tokens_seen,
                            "step": self.state.global_step}, f)
@@ -551,5 +522,3 @@ class ShapeTrainer(GRPOTrainer):
         if checkpoint is not None:
             state = torch.load(os.path.join(checkpoint, STATE_FILE), map_location="cpu", weights_only=False)
             self.flops_total, self.flops_saved_mark = state["flops_total"], state["flops_saved_mark"]
-            if self.estimator is not None and state["estimator"] is not None:
-                self.estimator.load_extra_state(state["estimator"])

@@ -1,7 +1,0 @@
-defaults: [_head, _self_]
-# Pair states from the same prompt when their measured success rates fall in the same bucket.
-# Fit a linear predictor of success on the resulting projection.
-kind: contrastive
-loss: bucket
-buckets: 4
-per_prompt: 16

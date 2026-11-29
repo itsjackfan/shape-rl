@@ -22,6 +22,7 @@ import numpy as np
 import pandas as pd
 import torch
 
+from credit import check_reader_args
 from credit import evaluate
 from credit.data import A_ROOT, score_points
 from credit_studies.yardstick import per_problem, summary
@@ -81,7 +82,9 @@ def main():
     out_json, which, checkpoint, folder = sys.argv[1], sys.argv[2], sys.argv[3], Path(sys.argv[4])
     states, (points, meta) = load_states(folder, which), score_points(which)
     readout0 = torch.load(A_ROOT / 'adapter/v2/readout0.pt', weights_only=False)
-    q = {'trained': torch.load(checkpoint, weights_only=False, map_location='cpu')['readout'].double().numpy(),
+    saved = torch.load(checkpoint, weights_only=False, map_location='cpu')
+    check_reader_args(saved.get('args', {}))
+    q = {'trained': saved['readout'].double().numpy(),
          'frozen': np.asarray(readout0['params'], float)}
     stats = {key: np.asarray(readout0[key], np.float32) for key in ('xmu', 'xsd', 'amu', 'asd')}
     points_ND = {mode: (states[key].astype(np.float32) - stats['xmu']) / stats['xsd']

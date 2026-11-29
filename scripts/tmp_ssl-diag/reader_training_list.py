@@ -16,6 +16,7 @@ import re
 import pandas as pd
 import torch
 
+from credit import check_reader_args
 from credit.data import pool
 from credit.train import _Order
 from shape_rl.data import check_reviewed_pairs, extra_exclusions, file_sha256
@@ -23,7 +24,7 @@ from shape_rl.data import check_reviewed_pairs, extra_exclusions, file_sha256
 
 _ORDER_ARGUMENTS = (
     "cache", "tag", "seed", "world_size", "eval_problems", "fit_problems",
-    "train_fraction", "passes", "max_updates", "largest", "mixed_lengths", "loss_power",
+    "train_fraction", "passes", "max_updates",
 )
 
 
@@ -31,7 +32,8 @@ def checkpoint_state(checkpoint):
     before = checkpoint.stat()
     digest = file_sha256(checkpoint)
     saved = torch.load(checkpoint, map_location="cpu", weights_only=False, mmap=True)
-    arguments = {"train_fraction": 1., "largest": False, **saved["args"]}
+    check_reader_args(saved["args"])
+    arguments = {"train_fraction": 1., **saved["args"]}
     after = checkpoint.stat()
     fields = ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")
     if any(getattr(before, key) != getattr(after, key) for key in fields):
@@ -56,13 +58,12 @@ def reuse_selection(path, checkpoint, arguments, expected_digest=None):
     source_arguments, source_digest = checkpoint_state(source)
     if previous["checkpoint_sha256"] != source_digest:
         raise ValueError("--like source checkpoint digest differs")
-    recorded = {"train_fraction": 1., "largest": False, **previous["arguments"]}
-    if json.loads(json.dumps(source_arguments, default=str)) != recorded:
+    recorded = {"train_fraction": 1., **previous["arguments"]}
+    # A record can hold largest=False for a checkpoint that does not store that argument.
+    if {"largest": False, **json.loads(json.dumps(source_arguments, default=str))} != {"largest": False, **recorded}:
         raise ValueError("--like recorded arguments differ from its checkpoint")
-    defaults = {"mixed_lengths": False, "loss_power": 1.0}
-    old_args, new_args = defaults | recorded, defaults | arguments
     for name in _ORDER_ARGUMENTS:
-        old, new = old_args[name], new_args[name]
+        old, new = recorded[name], arguments[name]
         if name == "cache":
             old, new = Path(old).resolve(), Path(new).resolve()
         if old != new:

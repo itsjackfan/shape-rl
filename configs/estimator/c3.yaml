@@ -1,9 +1,0 @@
-defaults: [_head, _self_]
-# Cluster projected states and predict success from the nearest cluster's smoothed success rate.
-kind: kmeans
-loss: pairs
-delta: 0.25
-buckets: 4
-per_prompt: 16
-clusters: 64
-kmeans_iters: 50

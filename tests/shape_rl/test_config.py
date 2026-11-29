@@ -6,7 +6,7 @@ from hydra.utils import instantiate
 from shape_rl.advantage import ZeroAdvantage
 
 MODELS = ["qwen3.5-4b", "qwen3.6-27b", "qwen3.6-35b-a3b", "tiny"]
-OBJECTIVES = ["grpo", "dr_grpo", "dapo", "noop", "hvalue", "hcritic", "hcluster"]
+OBJECTIVES = ["grpo", "dr_grpo", "dapo", "noop"]
 
 
 @pytest.mark.parametrize("model", MODELS)
@@ -22,9 +22,8 @@ def test_train_config_composes(cfg_factory, model, objective):
     args.to_json_string()  # Tracking and checkpoints require JSON-serializable trainer arguments.
     assert args.max_completion_length == cfg.model.max_new_tokens and args.chat_template_kwargs == {"enable_thinking": False}
     assert args.vllm_max_model_length == cfg.max_prompt_len + cfg.model.max_new_tokens
-    if objective in ("grpo", "dr_grpo", "dapo", "noop"):
-        est = instantiate(cfg.objective.estimator)
-        assert est is None or isinstance(est, ZeroAdvantage)
+    est = instantiate(cfg.objective.estimator)
+    assert est is None or isinstance(est, ZeroAdvantage)
 
 
 def test_eval_config_composes(cfg_factory):

@@ -1,5 +1,4 @@
 """Test building and scoring a temporary dataset of continuations from partial responses.
-The fixtures check request counts, restart behavior and storage limits across writers.
 """
 import gzip
 import json
@@ -11,7 +10,6 @@ import pytest
 import early_credit_build as builder
 import early_credit_score as scorer
 from early_credit_measure_test import CharacterTokenizer, FakeEngine
-from early_credit_storage import DatasetBudget
 
 
 @pytest.mark.parametrize("shards", [1, 2])
@@ -112,59 +110,3 @@ def test_open_list_to_scorable_dataset(tmp_path, monkeypatch, capsys, shards):
     monkeypatch.setattr(sys, "argv", args + smoke + ["--try-seed", "99"])
     with pytest.raises(ValueError, match="manifest changed"):
         builder.run(builder._args())
-
-
-@pytest.mark.parametrize("problems,draws,shards", [(5, 32, 1), (4, 33, 1), (4, 0, 1), (4, 32, 2)])
-def test_engine_smoke_size_is_bounded_before_manifest_or_engine(tmp_path, monkeypatch, problems, draws, shards):
-    monkeypatch.setattr(sys, "argv", [
-        "build", "--ids", str(tmp_path / "ids"), "--corpus", str(tmp_path),
-        "--rollout", str(tmp_path / "rollout"), "--output", str(tmp_path / "output"),
-        "--engine-smoke-without-roles", "--verify-smoke-plan", str(tmp_path / "plan.json"),
-        "--draws", str(draws), "--shards", str(shards),
-    ])
-    with pytest.raises(ValueError, match="engine smoke requires"):
-        builder.dataset_manifest(builder._args(), [f"{i:016x}" for i in range(problems)], None)
-    assert not (tmp_path / "output").exists()
-
-
-@pytest.mark.parametrize("defect", [
-    "missing_file", "missing_id", "duplicate_id", "seven_tries", "absent_try", "unranked_id",
-])
-def test_whole_list_rejected_before_owned_rows_are_available(tmp_path, defect):
-    first, second = "000000000000000a", "000000000000000b"
-    ranks = pd.DataFrame({"prompt_id": [first, second]})
-    row = dict(prompt_id=first, prompt_ids=[1], sample_ids=[[2]] * 8, answer="2")
-    pd.DataFrame([row]).to_parquet(tmp_path / "s000.prompts.parquet")
-    other = dict(row, prompt_id=second)
-    rows = {
-        "missing_id": [row],
-        "duplicate_id": [other, other],
-        "seven_tries": [dict(other, sample_ids=[[2]] * 7)],
-        "absent_try": [dict(other, sample_ids=[[2]] * 7 + [None])],
-    }.get(defect, [other])
-    if defect != "missing_file":
-        pd.DataFrame(rows).to_parquet(tmp_path / "s001.prompts.parquet")
-    if defect == "unranked_id":
-        ranks = ranks.iloc[:1]
-
-    with pytest.raises((ValueError, FileNotFoundError)):
-        builder.source_rows(tmp_path, ranks, [first, second], 8, owned=[first])
-
-
-def test_size_budget_accounts_for_replacement_across_writers(tmp_path):
-    (tmp_path / "manifest.json").write_text("{}")
-    ids = ["a", "b"]
-    budget = DatasetBudget(tmp_path, ids, 36)
-
-    def publish(owner, name, data):
-        temp = tmp_path / "write.part"
-        temp.write_bytes(data)
-        owner.publish(temp, tmp_path / f"{name}.json.gz")
-
-    publish(budget, "a", b"1" * 12)
-    publish(DatasetBudget(tmp_path, ids, 36), "b", b"2" * 5)
-    with pytest.raises(ValueError, match="storage budget"):
-        publish(budget, "b", b"3" * 6)
-    assert (tmp_path / "b.json.gz").read_bytes() == b"2" * 5
-    publish(budget, "a", b"1")
-    publish(budget, "b", b"3" * 15)

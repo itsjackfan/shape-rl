@@ -1,4 +1,0 @@
-# Stop fitting the success predictor when validation binary cross-entropy stops improving.
-head: {lr: 3.0e-3, weight_decay: 1.0e-2, batch: 4096, max_epochs: 100, patience: 5}
-# dim is the width of the unit-normalized projection. tau divides cosine similarities before the contrastive softmax.
-proj: {hidden: 512, dim: 128, lr: 1.0e-3, weight_decay: 1.0e-4, steps: 1500, batch: 512, tau: 0.1}

@@ -21,6 +21,7 @@ import pandas as pd
 import torch
 
 from credit_studies.peer_readout.coverage_credit import centred_points, open_read, point_forecasts
+from credit import check_reader_args
 from credit import evaluate, kernels
 from credit.data import A_ROOT, _competition_meta, score_points
 
@@ -196,6 +197,7 @@ def write_competition_peers(path, folder, points, meta, anchors, retained_N):
     values = {}
     for name, checkpoint in checkpoints.items():
         saved = torch.load(checkpoint, weights_only=False, map_location='cpu')
+        check_reader_args(saved.get('args', {}))
         values[name] = competition_values(*inputs, states[name], 'on', saved['readout'].numpy(),
                                           readout0, saved.get('handle'))
     values['frozen'] = competition_values(*inputs, states['extension'], 'off', readout0['params'],

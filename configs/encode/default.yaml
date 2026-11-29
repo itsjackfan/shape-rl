@@ -1,2 +1,0 @@
-batch_tokens: 65536  # Count padding toward the batch limit.
-follow: false  # Process new chunks until rollout/STOP appears, then finish pending chunks and write the index.

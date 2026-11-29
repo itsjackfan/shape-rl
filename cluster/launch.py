@@ -4,7 +4,7 @@ with each listed GPU type (at least 80 GB). --rtx adds the RTX partition to that
 --gpus 0 requests a CPU-only job. --shards N submits N jobs with distinct shard indices and a common num_shards.
 Each submission carries the experiment name and source hash so a restart checks the same code.
 
-Usage: python cluster/launch.py train|eval|rollout|encode|ssl [Hydra overrides] [--gpus N] [--rtx]
+Usage: python cluster/launch.py train|eval|rollout [Hydra overrides] [--gpus N] [--rtx]
        [--time D-HH:MM:SS] [--queues partition:account[:gpu],...] [--shards N] [--sbatch FLAGS]"""
 
 import argparse
@@ -116,13 +116,13 @@ def best_queue(gpus, rtx, time="2-00:00:00", qs=None, extra=()):
 
 def main(argv):
     parser = argparse.ArgumentParser()
-    parser.add_argument("entry", choices=["train", "eval", "rollout", "encode", "ssl"])
+    parser.add_argument("entry", choices=["train", "eval", "rollout"])
     parser.add_argument("--gpus", type=int, default=1)
     parser.add_argument("--rtx", action="store_true", help="also allow kempner_rtx (keep to a minimum)")
     parser.add_argument("--time", default="2-00:00:00")
     parser.add_argument("--queues", default=os.environ.get("SHAPE_RL_QUEUES") or None,
                         help="partition:account[:gpu],... (default: $SHAPE_RL_QUEUES, else QUEUES x GPUS)")
-    parser.add_argument("--shards", type=int, default=0, help="rollout/encode: submit N jobs with shard=i num_shards=N")
+    parser.add_argument("--shards", type=int, default=0, help="rollout: submit N jobs with shard=i num_shards=N")
     parser.add_argument("--sbatch", default="", help="extra sbatch flags, e.g. '--cpus-per-gpu=8 --mem-per-gpu=64G'")
     args, overrides = parser.parse_known_args(argv)
 

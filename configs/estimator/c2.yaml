@@ -1,7 +1,0 @@
-defaults: [_head, _self_]
-# Pair a sampled next token with replacements whose measured success rates differ by at most delta.
-# More distant replacements at the same prefix and sampled tokens from other prompts serve as negatives.
-# Fit a linear predictor of success on the resulting projection.
-kind: contrastive
-loss: pairs
-delta: 0.25

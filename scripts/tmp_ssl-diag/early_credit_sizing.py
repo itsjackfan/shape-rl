@@ -567,7 +567,6 @@ def main():
                   source_lines=dict(development="src/credit/data.py::score_points", pool="src/credit/data.py::pool",
                                     tries="src/credit/data.py::load_tries", distance="src/credit/evaluate.py::kind_of",
                                     rank="src/credit_studies/yardstick.py::per_problem",
-                                    disjoint="src/credit_studies/span_change/step_correction_error.py::chain_spans",
                                     tokens="src/shape_rl/rollout.py::branch_chunk"),
                   seed=args.seed, splits=args.splits, draws=args.draws, bootstrap=args.bootstrap,
                   assumptions=ASSUMPTIONS, selection=SELECTION, cells=cells, availability=available,

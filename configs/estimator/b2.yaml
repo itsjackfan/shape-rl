@@ -1,3 +1,0 @@
-defaults: [_head, _self_]
-# Fit logistic regression to standardized hidden states from the frozen policy.
-kind: linear

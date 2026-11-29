@@ -1,3 +1,0 @@
-defaults: [_head, _self_]
-# Use the prompt's success rate among finished responses for every prefix of that prompt.
-kind: pass_rate

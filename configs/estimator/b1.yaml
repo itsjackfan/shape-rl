@@ -1,5 +1,0 @@
-defaults: [_head, _self_]
-# Fit logistic regression to two standardized features from the distribution that produced the last prefix token:
-# its entropy and the log probability of the token actually used.
-kind: scalar
-head: {lr: 1.0e-2}

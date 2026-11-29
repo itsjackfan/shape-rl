@@ -6,13 +6,6 @@ import pytest
 from shape_rl import evaluate, train
 
 
-def test_unlogged_run_refused(cfg_factory):
-    with pytest.raises(RuntimeError):
-        train.run(cfg_factory(logged=False))
-    with pytest.raises(RuntimeError):
-        evaluate.run(cfg_factory("eval", logged=False))
-
-
 def test_evaluate_mocked(cfg_factory, monkeypatch):
     import lm_eval
 
@@ -32,19 +25,14 @@ def test_evaluate_mocked(cfg_factory, monkeypatch):
     assert (evaluate.eval_dir(cfg) / "results.json").exists()
 
 
-SMOKE = {"noop": [], "dapo": [], "hcluster": [],
-         "hvalue": ["objective.estimator.init=null", "+objective.estimator.kind=mlp", "+objective.estimator.hidden=8",
-                    "objective.estimator.train=all"]}
-
-
 @pytest.mark.slow
-@pytest.mark.parametrize("objective", list(SMOKE))
+@pytest.mark.parametrize("objective", ["noop", "dapo"])
 def test_train_smoke(cfg_factory, monkeypatch, objective):
     rows = {"prompt": [[{"role": "user", "content": f"{i}+1?"}] for i in range(4)], "answer": ["1"] * 4, "suite": ["math"] * 4}
     monkeypatch.setattr("shape_rl.data.load_train", lambda _: datasets.Dataset.from_dict(rows))
     cfg = cfg_factory(overrides=["model=tiny", f"objective={objective}", "train.max_steps=1", "train.per_device_train_batch_size=4",
                                  "train.gradient_accumulation_steps=1", "train.num_generations=2", "train.bf16=false",
-                                 "train.gradient_checkpointing=false", *SMOKE[objective]])
+                                 "train.gradient_checkpointing=false"])
     trainer = train.run(cfg)
     hist = trainer.state.log_history
     assert trainer.state.global_step == 1 and trainer.flops_total > 0

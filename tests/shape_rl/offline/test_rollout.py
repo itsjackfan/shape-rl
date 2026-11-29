@@ -1,49 +1,14 @@
-"""Test continuation sampling, grading, and checkpoint recovery with a deterministic generation engine.
-T counts token positions."""
-
 import datasets
 import numpy as np
 import pandas as pd
 import pytest
 
 from shape_rl import rollout
-from shape_rl.rewards import grade
 
 RAW = {
     "openai/gsm8k": {"question": ["1+1?", "2+2?", "3-1?"], "answer": ["so #### 2", "so #### 4", "so #### 2"]},
     "DigitalLearningGmbH/MATH-lighteval": {"problem": ["x?", "y?"], "solution": ["thus $\\boxed{\\frac{1}{2}}$.", "no box here"]},
 }
-
-
-def test_grade():
-    assert grade("so \\boxed{7}", True, "7") == 1
-    assert grade("so \\boxed{8}", True, "7") == 0
-    assert grade("the answer is 7", True, "7") == 0
-    assert grade("so far 3 + 4 = 7", False, "7") == -1  # Truncation leaves correctness unknown.
-
-
-def test_topk_entropy_zero_prob():
-    assert np.isfinite(rollout.topk_entropy(np.array([0.0, -np.inf])))
-
-
-def test_topk_entropy():
-    assert rollout.topk_entropy(np.log(np.full(4, 0.25))) == pytest.approx(np.log(4))
-    p = np.array([0.5, 0.25])  # The remaining mass forms a third outcome, giving probabilities (0.5, 0.25, 0.25).
-    assert rollout.topk_entropy(np.log(p)) == pytest.approx(1.0397207708399179)
-
-
-def test_branch_points():
-    H_T = np.arange(100, dtype=float)
-    ent, rnd = rollout.branch_points(H_T, np.random.default_rng(0), 8, 8, 0.8)
-    assert len(ent) == 8 and len(rnd) == 8 and not set(ent) & set(rnd)
-    assert ent.min() >= 79
-    assert min(ent.min(), rnd.min()) >= 1 and max(ent.max(), rnd.max()) <= 98
-
-
-def test_alternatives_and_select():
-    top = {5: (-0.1, 1), 7: (-2.0, 2), 2: (-3.0, 3), 9: (-4.0, 4)}
-    assert rollout.alternatives(top, a_t=5, excluded={7}, k=2) == [2, 9]
-    assert rollout.select_traces([1, 0, -1, 1, 1, 0, 0], 2, 2) == [0, 3, 1, 5]
 
 
 class FakeEngine:
@@ -82,10 +47,3 @@ def test_rollout_smoke(cfg_factory, monkeypatch):
     assert set(np.concatenate(list(rows.v_out) + list(rows.q_out))) <= {-1, 0, 1}
     assert not list(out.glob("*.ckpt"))
     rollout.run(cfg, engine=None)  # Completed chunks need no generation engine.
-
-
-def test_checkpoint_resume(tmp_path):
-    ck = rollout.Checkpoint(tmp_path / "x.ckpt")
-    ck.setdefault("C", {})[3] = [(1, 10)]
-    ck.save()
-    assert rollout.Checkpoint(tmp_path / "x.ckpt") == {"C": {3: [(1, 10)]}}

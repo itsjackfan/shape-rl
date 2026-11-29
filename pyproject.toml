@@ -34,7 +34,7 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/shape_rl", "src/credit"]
+packages = ["src/shape_rl", "src/credit", "src/credit_studies"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
