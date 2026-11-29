@@ -85,9 +85,11 @@ class LayerStats:
                 continue
             # For n unit vectors, the sum of off-diagonal dot products is the squared norm of their sum minus n.
             pair = lambda u: float((u.pow(2).sum() - n) / (n * (n - 1)))
+            varshare = 1 - float((ws / n).pow(2).sum()) / (wsq / n) if wsq else float("nan")
             out.update({f"res_norm/{i}": rn / n, f"res_maxabs/{i}": rm / n, f"res_cos/{i}": pair(xu),
-                        f"w_norm/{i}": wn / n, f"w_cos_res/{i}": wcr / n, f"w_cos/{i}": pair(wu),
-                        f"w_varshare/{i}": 1 - float((ws / n).pow(2).sum()) / (wsq / n)})
+                        f"w_norm/{i}": wn / n, f"w_cos_res/{i}": wcr / n,
+                        f"w_cos/{i}": pair(wu) if wsq else float("nan"),
+                        f"w_varshare/{i}": varshare})
             if er_n:
                 out[f"res_erank/{i}"] = er_sum / er_n
         self.reset()
@@ -114,11 +116,12 @@ class OptimStats:
     grad_norm is the gradient norm before the update, before clipping under DeepSpeed and after clipping in the
     standard trainer callback. grad_cos compares this gradient with the previous measured gradient in the same
     parameter group. update_rel = ||W_after - W_before|| / ||W_after||. Sum squares and dot products across
-    parameter partitions before forming each norm or cosine."""
+    parameter partitions before forming each norm or cosine. Count replicated parameters once."""
     KINDS = ("grad", "upd", "w", "dot", "last")
 
-    def __init__(self, model):
+    def __init__(self, model, num_processes=1):
         self.params = [(n, p) for n, p in model.named_parameters() if p.requires_grad]
+        self.num_processes = num_processes
         self.groups = sorted({layer_group(n) for n, _ in self.params})
         self.prev, self.last = {}, {}
 
@@ -137,13 +140,14 @@ class OptimStats:
         for n, p in self.params:
             w, g = self._local(p)
             grp = layer_group(n)
+            copies = 1 if hasattr(p, "ds_id") else self.num_processes
             if g is not None:
                 g = g.float()
-                self.sq[("grad", grp)] += float(g.pow(2).sum())
+                self.sq[("grad", grp)] += float(g.pow(2).sum()) / copies
                 if self.had_last and n in self.last:
                     last = self.last[n].to(g.device).float()
-                    self.sq[("dot", grp)] += float((g * last).sum())
-                    self.sq[("last", grp)] += float(last.pow(2).sum())
+                    self.sq[("dot", grp)] += float((g * last).sum()) / copies
+                    self.sq[("last", grp)] += float(last.pow(2).sum()) / copies
                 self.last[n] = g.to("cpu", torch.bfloat16, copy=True)
             # Snapshot the weights before the in-place optimizer update.
             self.prev[n] = w.detach().to("cpu", torch.float32, copy=True)
@@ -155,8 +159,9 @@ class OptimStats:
             w, _ = self._local(p)
             d = w.float() - self.prev.pop(n).to(w.device)
             g = layer_group(n)
-            s[("upd", g)] += float(d.pow(2).sum())
-            s[("w", g)] += float(w.float().pow(2).sum())
+            copies = 1 if hasattr(p, "ds_id") else self.num_processes
+            s[("upd", g)] += float(d.pow(2).sum()) / copies
+            s[("w", g)] += float(w.float().pow(2).sum()) / copies
 
         # Use the same reduction order on every process so weight and gradient partitions add by group.
         keys = [(k, g) for g in self.groups for k in self.KINDS]

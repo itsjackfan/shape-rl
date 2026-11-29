@@ -19,3 +19,25 @@ def test_logger_on_log(cfg_factory, tmp_path, monkeypatch):
     assert second["perf/tokens_per_sec"] > 0 and second["perf/steps_per_sec"] > 0
     assert (tmp_path / "wandb_id").exists()
     logger.finish()
+
+
+def test_logger_recovers_token_throughput_after_missing_count(cfg_factory, tmp_path, monkeypatch):
+    logged = []
+    logger = tracking.WandbLogger(cfg_factory(), tmp_path)
+    monkeypatch.setattr(logger, "log", logged.append)
+    times = iter([1., 2., 3., 5.])
+    monkeypatch.setattr(tracking.time, "perf_counter", lambda: next(times))
+
+    class State:
+        global_step = 0
+
+    for step, tokens in enumerate([100., None, 300., 500.], start=1):
+        State.global_step = step
+        logs = {} if tokens is None else {"num_tokens": tokens}
+        logger.on_log(None, State(), None, logs=logs)
+    assert "perf/tokens_per_sec" not in logged[1]
+    assert "perf/tokens_per_sec" not in logged[2]
+    assert logged[2]["perf/steps_per_sec"] == 1.
+    assert logged[3]["perf/tokens_per_sec"] == 100.
+    assert logged[3]["perf/steps_per_sec"] == .5
+    logger.finish()

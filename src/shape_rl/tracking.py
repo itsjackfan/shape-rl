@@ -65,7 +65,7 @@ class WandbLogger(TrainerCallback):
         if self.last is not None:
             t0, s0, n0 = self.last
             m["perf/steps_per_sec"] = (state.global_step - s0) / (now - t0)
-            if tokens is not None:
+            if tokens is not None and n0 is not None:
                 m["perf/tokens_per_sec"] = (tokens - n0) / (now - t0)
         self.last = (now, state.global_step, tokens)
         self.log(m)

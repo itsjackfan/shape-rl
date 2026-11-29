@@ -155,6 +155,8 @@ class ConservedStep(StepCredit):
         start = time.perf_counter()
         rows = self._read(obs, rewards_N, G, local) if self.weight else [{} for _ in plain_n]
         seconds = time.perf_counter() - start if self.weight else 0.
+        if "sample_positions" in obs:
+            obs["sample_positions"].extend(map(list, rows))
         std_n = nanstd(rewards_N.view(-1, G), dim=1).repeat_interleave(G)[local]
         adv_nT, delta_nT, support_nT = self.coefficients(plain_n, std_n, mask_nT, obs["boxes"], rows)
 
@@ -241,6 +243,8 @@ class SampledStep(StepCredit):
                 )
         seconds = time.perf_counter() - start if self.weight else 0.
         values = [{t: (v + b[t]) / 2 for t, v in a.items()} for a, b in zip(*halves)]
+        if "sample_positions" in obs:
+            obs["sample_positions"].extend(map(list, values))
         args = (plain_n, std_n, mask_nT, boxes, values)
         if self.rule == "td":
             means_n = grouped.mean(1).repeat_interleave(G)[local]

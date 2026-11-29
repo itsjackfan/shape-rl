@@ -1,7 +1,57 @@
 import json
+import math
+from collections import defaultdict
+from types import SimpleNamespace
 
 import datasets
 import pytest
+import torch
+
+from shape_rl.diagnostics import LayerStats, OptimStats
+from shape_rl.trainer import OptimDiag
+
+
+def test_zero_decoder_write_has_undefined_variance_share_and_cosine():
+    stats = LayerStats([None], D=2)
+    residual = torch.tensor([[1., 0.], [0., 1.]])
+    stats.update(0, residual, torch.zeros_like(residual))
+    metrics = stats.finalize(lambda value: value, "cpu")
+    assert math.isnan(metrics["w_varshare/0"])
+    assert math.isnan(metrics["w_cos/0"])
+    assert metrics["w_norm/0"] == 0
+    assert metrics["res_norm/0"] == 1
+
+
+@pytest.mark.parametrize("partitioned, expected_norm", [
+    ((False, False), 5.),
+    ((True, True), math.sqrt(50)),
+    ((False, True), math.sqrt(41)),
+])
+def test_optimizer_norm_counts_each_parameter_once(monkeypatch, partitioned, expected_norm):
+    params = [torch.nn.Parameter(torch.tensor([1.])), torch.nn.Parameter(torch.tensor([2.]))]
+    for parameter, gradient, sharded in zip(params, (3., 4.), partitioned):
+        parameter.grad = torch.tensor([gradient])
+        if sharded:
+            parameter.ds_id = 0
+    # Stand in for DeepSpeed's local-partition getters with already-local tensors.
+    monkeypatch.setattr(OptimStats, "_local", staticmethod(lambda p: (p.data, p.grad)))
+    model = SimpleNamespace(named_parameters=lambda: zip(("layers.0.a", "layers.0.b"), params))
+    trainer = SimpleNamespace(
+        model=model, is_deepspeed_enabled=False, sampled_credit=False,
+        accelerator=SimpleNamespace(unwrap_model=lambda value: value, device="cpu", num_processes=2),
+        state=SimpleNamespace(global_step=0), _reduce_sum=lambda value: value * 2,
+        _metrics={"train": defaultdict(list)},
+    )
+    callback = OptimDiag(trainer, every=1)
+    callback.on_train_begin(None, None, None)
+    callback.on_pre_optimizer_step(None, None, None)
+    with torch.no_grad():
+        for parameter in params:
+            parameter.add_(1)
+    callback.on_optimizer_step(None, None, None)
+    metrics = trainer._metrics["train"]
+    assert metrics["optim/grad_norm/total"] == pytest.approx([expected_norm])
+    assert metrics["optim/grad_norm/layer00"] == pytest.approx([expected_norm])
 
 
 @pytest.mark.slow

@@ -1,10 +1,14 @@
 """Test policy training with prefix values estimated by sampling continuations from a response cut at a token position.
 N counts all tries (sampled responses), n local tries, T completion tokens, and C draws per prefix."""
 import sys
+from collections import defaultdict
+from contextlib import nullcontext
 from types import SimpleNamespace
+import pytest
 import torch
 
 from shape_rl.advantage import SampledStep, group_relative
+from shape_rl.trainer import ShapeTrainer
 
 
 def engine(requests, suffix, finish=lambda j: "stop"):
@@ -49,3 +53,40 @@ def test_flat_groups_draw_only_when_switched_on_and_keep_credit_and_metric_names
     assert "split_half/nonflat_groups/early_pearson" in skip_metrics
     assert "split_half/all_groups/early_pearson" in every_metrics
     assert "own_residual/fixed_512/mean" in skip_metrics
+
+
+@pytest.fixture
+def weight_check_trainer():
+    trainer_weight, engine_weight = torch.ones(8), torch.ones(8)
+    name = "model.layers.0.mlp.down_proj.weight"
+    model = SimpleNamespace(training=True, named_parameters=lambda: [(name, trainer_weight)])
+    engine_model = SimpleNamespace(named_parameters=lambda: [(name, engine_weight)])
+    runner = SimpleNamespace(model=engine_model)
+    executor = SimpleNamespace(driver_worker=SimpleNamespace(model_runner=runner))
+    generation = SimpleNamespace(mode="colocate", tensor_parallel_size=1, enable_sleep_mode=False,
+                                 model=model, _dist=SimpleNamespace(gather_params=lambda params: nullcontext()),
+                                 llm=SimpleNamespace(llm_engine=SimpleNamespace(model_executor=executor)))
+    trainer = SimpleNamespace(model=model, vllm_generation=generation,
+                              accelerator=SimpleNamespace(device="cpu", gather=lambda x: x),
+                              _metrics={"train": defaultdict(list)}, log=lambda metrics: None)
+    return trainer, trainer_weight, engine_weight
+
+
+@pytest.mark.parametrize("second_weight", [1., 2.])
+def test_engine_weight_agreement_logs_movement(weight_check_trainer, second_weight):
+    trainer, trainer_weight, engine_weight = weight_check_trainer
+    ShapeTrainer._check_sampled_engine_weights(trainer)
+    trainer_weight.fill_(second_weight)
+    engine_weight.fill_(second_weight)
+    ShapeTrainer._check_sampled_engine_weights(trainer)
+    metrics = trainer._metrics["train"]
+    assert metrics["engine_weights/rank_0/matches_trainer"] == [1., 1.]
+    assert metrics["engine_weights/rank_0/changed_from_first"] == [0., float(second_weight != 1.)]
+
+
+def test_engine_weight_mismatch_still_aborts(weight_check_trainer):
+    trainer, _, engine_weight = weight_check_trainer
+    ShapeTrainer._check_sampled_engine_weights(trainer)
+    engine_weight.fill_(2.)
+    with pytest.raises(RuntimeError, match="mismatched engine weights"):
+        ShapeTrainer._check_sampled_engine_weights(trainer)

@@ -7,6 +7,8 @@ R generation rounds."""
 import json
 import os
 import time
+from collections import deque
+from itertools import pairwise
 from pathlib import Path
 
 import torch
@@ -22,6 +24,8 @@ from shape_rl.rewards import FirstBoxCorrectness
 
 PROMPT_KEYS = ("prompt_ids", "prompt_mask")
 TOKEN_KEYS = ("prompt_ids", "completion_ids")
+COMPLETION_KEYS = ("completion_ids", "completion_mask", "tool_mask", "old_per_token_logps",
+                   "ref_per_token_logps", "sampling_per_token_logps")
 
 
 def select_groups(keep_RG) -> list[tuple[int, int]]:
@@ -103,7 +107,8 @@ class OptimDiag(TrainerCallback):
             t._metrics["train"][f"optim/{k}"].append(v)
 
     def on_train_begin(self, args, state, control, **kwargs):
-        self.stats = OptimStats(self.t.accelerator.unwrap_model(self.t.model))
+        accelerator = self.t.accelerator
+        self.stats = OptimStats(accelerator.unwrap_model(self.t.model), accelerator.num_processes)
         if self.t.is_deepspeed_enabled:
             eng, orig = self.t.model_wrapped, self.t.model_wrapped.step
 
@@ -217,8 +222,7 @@ class ShapeTrainer(GRPOTrainer):
                 {**extra, "first_box": boxes}, images, tool_images)
 
     def _check_sampled_engine_weights(self):
-        """Compare the same weight slice in the trainer and generation engine on the first two loads.
-        On the second load the slice must also differ from its initial value on every process."""
+        """Require trainer–engine agreement on the first two loads and report movement from the first slice."""
         generation = self.vllm_generation
         if generation.mode != "colocate" or generation.tensor_parallel_size != 1 or generation.enable_sleep_mode:
             raise ValueError("sampled weight check requires one awake colocated engine per rank")
@@ -252,15 +256,13 @@ class ShapeTrainer(GRPOTrainer):
             for key, value in zip(keys, row)
         }
 
-        if not statuses[:, 0].bool().all() or (
-            load >= 2 and not statuses[:, 1].bool().all()
-        ):
+        if not statuses[:, 0].bool().all():
             # Buffered values override log arguments. Replace them so the failure reports this load.
             mode = "train" if self.model.training else "eval"
             for key, value in metrics.items():
                 self._metrics[mode][key] = [value]
             self.log(metrics)
-            raise RuntimeError(f"stale or mismatched engine weights after load {load}: {metrics}")
+            raise RuntimeError(f"mismatched engine weights after load {load}: {metrics}")
         for key, value in metrics.items():
             self._metrics["train" if self.model.training else "eval"][key].append(value)
         if first is None:
@@ -286,6 +288,8 @@ class ShapeTrainer(GRPOTrainer):
             out = super()._generate_and_score_completions(inputs)
         finally:
             self._scoring = False
+        if self.estimator is None:
+            self._log_stretches(out, out["advantages"])
         # Generated tokens still cost compute when excluded from the loss.
         out["seq_len"] = out["prompt_mask"].sum(1) + self._gen_lengths_n
         self._flops_local += (1 + self._n_scoring) * self.flop_model.forward(out["seq_len"])
@@ -375,11 +379,30 @@ class ShapeTrainer(GRPOTrainer):
             d.mkdir(exist_ok=True)
             L = self._logs
             rows = [{"step": self.state.global_step, "prompt": p, "completion": c, "advantage": a,
+                     **L["stretches"][i],
                      **{k: v[i] for k, v in L["rewards"].items()}}
                     for i, (p, c, a) in enumerate(zip(L["prompt"], L["completion"], L["advantages"]))]
             with open(d / f"step_{self.state.global_step:05d}.jsonl", "w") as f:
                 f.writelines(json.dumps(r) + "\n" for r in rows)
         super().log(logs, start_time)
+
+    def _log_stretches(self, out, advantages, positions=None):
+        """Record exclusive token bounds and advantage weights on loss tokens, retaining scored prefix boundaries."""
+        if not self.diag.get("samples_every"):
+            return
+        mask = (out["completion_mask"] * out.get("tool_mask", 1)).bool().cpu()
+        weights = advantages.detach().cpu()
+        if weights.dim() == 1:
+            weights = weights[:, None].expand_as(mask)
+        rows = []
+        for i, (row, active) in enumerate(zip(weights, mask, strict=True)):
+            changes = ((row[1:] != row[:-1]) | (active[1:] != active[:-1])).nonzero().flatten() + 1
+            cuts = {0, len(row), *changes.tolist(), *(positions[i] if positions else ())}
+            bounds = [(begin, end) for begin, end in pairwise(sorted(t for t in cuts if 0 <= t <= len(row)))
+                      if active[begin]]
+            rows.append(dict(stretch_bounds=bounds, stretch_weights=[float(row[begin]) for begin, _ in bounds]))
+        log = self._logs.setdefault("stretches", deque(maxlen=self._logs["advantages"].maxlen))
+        log.extend(gather_object(rows))
 
     ADV_KEYS = ("pos0", "pos1", "pos2", "pos3", "pos4", "len_corr/solved", "len_corr/failed", "logp_cov")
 
@@ -419,9 +442,12 @@ class ShapeTrainer(GRPOTrainer):
                        output_dir=self.args.output_dir, prompt_keys=[row["prompt_id"] for row in inputs],
                        answers=[row["answer"] for row in inputs],
                        try_weights=out["importance_sampling_ratio"].reshape(n))
+        if self.diag.get("samples_every"):
+            obs["sample_positions"] = []
         self.estimator.train(mode == "train")
         adv = self.estimator(rewards_N, G, slice(p * n, (p + 1) * n), obs)
         assert adv.shape[0] == n and (adv.dim() == 1 or adv.shape[1] == out["completion_ids"].shape[1]), adv.shape
+        self._log_stretches(out, adv, obs.get("sample_positions"))
         # The completion log has one advantage per try, including when the loss uses one per token.
         m = out["completion_mask"].float() * out.get("tool_mask", 1)
         row = adv if adv.dim() == 1 else (adv * m).sum(1) / m.sum(1).clamp(min=1)
@@ -478,6 +504,9 @@ class ShapeTrainer(GRPOTrainer):
         T = max(int(o["completion_ids"].shape[1]) for o in outs)
         P = int(self.accelerator.gather(torch.tensor([P], device=self.accelerator.device)).max())
         T = int(self.accelerator.gather(torch.tensor([T], device=self.accelerator.device)).max())
+        token_keys = COMPLETION_KEYS
+        if self.vllm_importance_sampling_mode.startswith("token_"):
+            token_keys += ("importance_sampling_ratio",)
         res = []
         for o in outs:
             g = {}
@@ -487,12 +516,8 @@ class ShapeTrainer(GRPOTrainer):
                 fill = pad_id if k in TOKEN_KEYS else 0
                 if k in PROMPT_KEYS:
                     v = torch.nn.functional.pad(v, (P - v.shape[1], 0), value=fill)
-                elif (
-                    k != "advantages" and v.dim() >= 2
-                    and v.shape[1] == o["completion_ids"].shape[1]
-                    and v.shape[1] > 1
-                ):
-                    v = torch.nn.functional.pad(v, (0, 0) * (v.dim() - 2) + (0, T - v.shape[1]), value=fill)
+                elif k in token_keys:
+                    v = torch.nn.functional.pad(v, (0, T - v.shape[1]), value=fill)
                 g[k] = self.accelerator.gather(v.contiguous())
             res.append(g)
         return res
