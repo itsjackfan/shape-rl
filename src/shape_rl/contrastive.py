@@ -1,9 +1,7 @@
-"""Contrastive projections z = g(h) for the offline estimators C0-C3 (shape_rl.ssl): the training data of each loss, the
-losses and the projection fit. g = MLP, then unit norm. Each loss returns a scalar for one sampled batch.
+"""Train a projection of hidden states onto the unit sphere. Each branch row stores the state before a token in slot 0
+and the state after candidate token j in slot 1 + j.
 
-Shapes: N = branch rows, S = 1 + A slots (slot 0 = h(s_t), slot 1 + j = h(s_t, a_j)), D = state dim, Z = projection dim,
-B = batch.
-"""
+N branch rows, S slots, A candidate tokens, D hidden features, Z projected features, B sampled rows."""
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -12,11 +10,12 @@ from shape_rl.advantage import mlp
 
 
 def train_data(idx, tr_rows, rate_NS, fin_NS, code_N, buckets, dev):
-    """Sampling tables of the three losses (train rows only; code_N = numpy prompt codes).
-    traj: C0, per trace (prompt code, [(row, slot)] of its on-trace states sorted by position: h_v at pos - 1, h_q[a_t] at
-      pos; branch points t and t + 1 share a state, so it is kept once).
-    prompt_items: C1, per prompt an array of labelled (row, slot, success-rate bucket).
-    Q, Qok, pair_rows: C2, MC Q of each action, its label mask, and the rows whose a_t is labelled."""
+    """Index adjacent states, success-rate buckets and candidate tokens with measured success rates.
+    traj orders (row, slot) pairs by position within a training try. At consecutive branch positions, the state
+    after the first token also precedes the second. Keep it once. prompt_items lists (row, slot, bucket) for slots
+    with a finished draw. Split [0, 1] into equal-width buckets and include a success rate of one in the last bucket.
+    Q holds success rates after each candidate, Qok marks observed rates, and pair_rows selects training rows
+    with an observed rate for the sampled token."""
     traj = []
     for _, g in idx[tr_rows].groupby("trace_id"):
         st = sorted([(p - 1, i, 0) for i, p in zip(g.index, g.pos)] + [(p, i, 1) for i, p in zip(g.index, g.pos)])
@@ -32,23 +31,24 @@ def train_data(idx, tr_rows, rate_NS, fin_NS, code_N, buckets, dev):
 
 
 def positive_logp(s, pos):
-    """Supervised-contrastive loss: minus the mean log-probability of an anchor's positives, averaged over the anchors (rows)
-    with >= 1 positive. s: logits, -inf at non-candidates; pos: positives mask of the same shape."""
+    """Average the negative log probability of positives within each anchor, then across anchors that have positives.
+    Excluded candidates must have logits of negative infinity."""
     logp = s - torch.logsumexp(s, 1, keepdim=True)
     n = pos.sum(1)
     keep = n > 0
     if not keep.any():
-        return s[torch.isfinite(s)].sum() * 0  # no positives in the batch: 0, with a graph to g
+        return s[torch.isfinite(s)].sum() * 0  # Keep a gradient path even when the batch has no positive pairs.
     return -(logp.masked_fill(~pos, 0).sum(1)[keep] / n[keep]).mean()
 
 
 def supcon(z, pos, valid, tau):
-    """Supervised contrastive loss: pos[i, j] marks positives of anchor i; valid[i, j] marks candidates (self excluded)."""
+    """Use logits dot(z_i, z_j) / tau and normalize over valid candidates for anchor i. Exclude the diagonal
+    from both masks. Each eligible anchor has equal weight regardless of its number of positives."""
     return positive_logp((z @ z.T / tau).masked_fill(~valid, float("-inf")), pos)
 
 
 def loss_trajectory(g, X_NSD, data, rng, E):
-    """C0, label-free InfoNCE: positive = the next on-trace state (by position) in the same trace; negatives = other prompts."""
+    """Pair adjacent recorded states of one response in both directions. Use states from other prompts as negatives."""
     dev, tr = X_NSD.device, data["traj"]
     pick = rng.choice(len(tr), E.proj.batch, replace=len(tr) < E.proj.batch)
     a, p, pr = [], [], []
@@ -64,7 +64,7 @@ def loss_trajectory(g, X_NSD, data, rng, E):
 
 
 def loss_bucket(g, X_NSD, data, rng, E):
-    """C1, supervised contrastive: positives = same-prompt labelled states in the same success-rate bucket."""
+    """Treat states as positives when they share both a prompt and a bucket of measured continuation success rates."""
     dev, groups = X_NSD.device, data["prompt_items"]
     n_p = max(1, E.proj.batch // E.per_prompt)
     ps = rng.choice(len(groups), n_p, replace=len(groups) < n_p)
@@ -77,12 +77,12 @@ def loss_bucket(g, X_NSD, data, rng, E):
 
 
 def loss_pairs(g, X_NSD, data, rng, E):
-    """C2, counterfactual pairs: anchor h(s_t, a_t); positives = replacements a' with |dQ| <= delta, hard negatives = |dQ| > delta;
-    anchors of rows from other prompts are extra negatives. Candidates are indexed [anchor b, row c, action j]."""
+    """Pair a sampled action with replacements whose success rates differ by at most delta.
+    Other labelled replacements and sampled actions from different prompts serve as negatives."""
     dev = X_NSD.device
     r = torch.as_tensor(rng.choice(data["pair_rows"], E.proj.batch, replace=len(data["pair_rows"]) < E.proj.batch), device=dev)
     Bn, A = len(r), X_NSD.shape[1] - 1
-    z_BAZ = g(X_NSD[r, 1:].flatten(0, 1)).view(Bn, A, -1)  # action 0 = a_t
+    z_BAZ = g(X_NSD[r, 1:].flatten(0, 1)).view(Bn, A, -1)  # The first action is the sampled token.
     Q_BA, ok_BA, code = data["Q"][r], data["Qok"][r], data["code"][r]
     own = torch.eye(Bn, dtype=torch.bool, device=dev)[:, :, None]
     alt = (torch.arange(A, device=dev) > 0)[None, None]
@@ -97,7 +97,7 @@ LOSSES = {"trajectory": loss_trajectory, "bucket": loss_bucket, "pairs": loss_pa
 
 
 def fit_projection(X_NSD, data, E, seed):
-    """g_net trained by the estimator's contrastive loss (settings in E.proj); z = F.normalize(g_net(h))."""
+    """Return the trained projection network in evaluation mode. Normalize its output before comparing states."""
     g_net = mlp(X_NSD.shape[-1], E.proj.hidden, E.proj.dim).to(X_NSD.device)
     opt = torch.optim.AdamW(g_net.parameters(), lr=E.proj.lr, weight_decay=E.proj.weight_decay)
     rng = np.random.default_rng(seed)

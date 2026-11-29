@@ -1,5 +1,14 @@
-"""Answer geometry and losses. N: points, P: selected point-bank views, J: tries,
-C: answer categories, D: hidden features, Q: readout coefficients, R: adapter rank.
+"""Forecast a try's answer from cue states, the hidden states at the end of an appended answer prompt.
+A try is one sampled response, and its bank holds answers and states from other tries for the same problem (peers).
+
+An answered peer supplies its cue state at T1, immediately before its detected answer box. Append the answer prompt
+to that prefix to obtain the cue state. Centre each prefix on the other prefixes at that position and each reference
+on the bank mean. Scale each feature by its training spread. For a represented answer c, s_c is
+the mean cosine between the query and its references, and n_c counts those references. The target is the try's
+answer category when represented, or the extra unmatched category otherwise.
+
+N points, P selected views or pairs, J tries, C answer categories, D hidden features, Q readout coefficients, R rank.
+K indexes peer keys or projected features, B indexes chunks in a batch, and E indexes eligible rows.
 """
 from dataclasses import dataclass, field
 import math
@@ -16,11 +25,14 @@ BINS = ['<=256', '257-1024', '>1024']
 
 
 class Readout(nn.Module):
-    """Five coefficients, or six for the position-dependent unmatched comparator.
-
-    A peer-match readout appends two coefficients for the mismatch with the
-    best represented answer. All its inputs are already in the named scores.
-    """
+    """At token t let u = log(1 + t / 256). The logit for a represented category c is
+    (q0 + q1*u) * s_c + (q2 + q3*u) * log(n_c). Empty categories have zero probability.
+    The unmatched logit is q4 plus q5*u when a sixth base coefficient is present. With an unmatched feature m,
+    add (a + b*u)*m. Peer-match checkpoints append a and b to the base coefficients and use m = 1 - max_c s_c
+    over represented answers. Direction mode uses the cosine between the centred query and a learned direction.
+    unseen_match subtracts separate running centres from standardized queries and references. It sets m to one minus
+    the largest category mean cosine over represented answers. Each centre moves 1 - momentum of the way toward its
+    current mean at each update. Softmax over the named and unmatched logits gives the forecast."""
     def __init__(self, init=None, width=None, unseen_match=False, peer_match=False):
         super().__init__()
         values = torch.tensor(init if init is not None else [1., 0., 1., 0., -3.], dtype=torch.float32)
@@ -35,7 +47,7 @@ class Readout(nn.Module):
             self.unseen = nn.Parameter(torch.zeros(2))
 
     def handle(self):
-        """Save the learned unseen term and its centring statistics."""
+        """Return checkpoint data for the unmatched-answer feature, or None if it has no separate parameters."""
         if self.centres is not None:
             point_D, reference_D = self.centres.cpu()
             return dict(kind='match', unseen=self.unseen.detach().cpu(),
@@ -96,7 +108,9 @@ class Readout(nn.Module):
 
     @staticmethod
     def numpy_logits(q_Q, scores_C, count_C, u, unseen=None):
-        """Five or six base coefficients. Peer-match checkpoints append a, b to that vector."""
+        """Return category and unmatched logits. Supply only represented categories with positive counts.
+        The optional last two coefficients weight mismatch.
+        """
         if len(q_Q) in (7, 8):
             unseen = (q_Q[-2:], 1 - np.max(scores_C[count_C > 0]))
             q_Q = q_Q[:-2]
@@ -136,9 +150,9 @@ class AuxPredictor(nn.Module):
 
 
 class LatentPredictor(nn.Module):
-    """Future cue-state prediction. Centred cue states are projected by a fixed random orthonormal map R (D x width,
-    the same for every run) and normalized; a trainable residual map A, zero at the start, predicts the projection of
-    the same try's cue state at a later position."""
+    """For a centred cue state x, let z = normalize(x @ R). The fixed D by width matrix R has orthonormal columns
+    and uses the same seed for each initialization. Predict a later projection as normalize(z + z @ A).
+    The trainable width by width matrix A starts at zero, so the first prediction copies z."""
     def __init__(self, D, width=64):
         super().__init__()
         generator = torch.Generator().manual_seed(0)
@@ -153,15 +167,11 @@ class LatentPredictor(nn.Module):
 
 
 class ChunkPredictor(nn.Module):
-    """Chunk-conditioned prediction (Kaden's 2026-11-15 idea; Codex's specification of 2026-11-26). From a try's
-    centred unit cue state z and the text it writes next, predict the unit state of a later position. The chunk
-    enters as the frozen model's cue state after reading the chunk alone (Encoder.read_alone), standardized with the
-    given statistics of such states on training problems and scaled to norm sqrt(D); E maps it to `width` features.
-    The transition is Linear(D + width, hidden), GELU, Linear(hidden, D) with a zero last layer, so the first
-    prediction copies z. The copied state passes no gradient (stop-gradient on the direct path): the cue state is
-    trained only through the transition, not pulled toward the later target by the shortcut (Codex's fact-check,
-    2026-11-26). The first version fed the mean input embedding centred on the vocabulary mean; those inputs were
-    nearly the same for every chunk (cosine 0.99), so that version never used the chunk."""
+    """Predict from the centred unit cue state z and the intervening tokens. Read those tokens alone with the
+    adapter off. Standardize their cue state with training chunk statistics and scale it to norm sqrt(D) to give e.
+    A linear map E compresses e to width features. Let h = T([sqrt(D)*z, E(e)]), where T has a hidden GELU layer
+    and D outputs. The prediction is normalize(stop_gradient(z) + h / sqrt(D)). T's last layer starts at zero,
+    so the first prediction copies z. Only the transition passes gradients back to z."""
     def __init__(self, mean_D, sd_D, hidden=128, width=64):
         super().__init__()
         D = len(mean_D)
@@ -177,7 +187,7 @@ class ChunkPredictor(nn.Module):
         nn.init.zeros_(self.transition[2].bias)
 
     def encode(self, alone_BD):
-        """The chunks' inputs to E: their read-alone cue states, standardized, at norm sqrt(D)."""
+        """Standardize the isolated chunks' cue states and scale each nonzero vector to norm sqrt(D)."""
         return F.normalize((alone_BD.float() - self.mean) / (self.sd + 1e-3), dim=-1) * self.scale
 
     def forward(self, z_PD, chunk_PD):
@@ -186,27 +196,29 @@ class ChunkPredictor(nn.Module):
 
 
 def centred_points(states_ND, mean_D, sd_D):
-    """Standardized states minus the mean of the other states at the same position."""
+    """Subtract the mean of the other standardized states at the same position from each row."""
     points_ND = (states_ND - mean_D) / sd_D
     return points_ND - (points_ND.sum(0, keepdim=True) - points_ND) / (len(points_ND) - 1)
 
 
 def _soft_cross_entropy(target_NC, logp_NC):
-    """Cross-entropy against a soft target; classes with zero target add nothing, even at -inf."""
+    """Ignore zero target probabilities even when the corresponding log probability is negative infinity."""
     return -(target_NC * logp_NC.masked_fill(target_NC == 0, 0.)).sum(1)
 
 
 def std_refs(states_JD, mean_D, sd_D):
-    """Legacy standardized references plus raw states and spread for peer centring."""
+    """Return standardized end states, their leave-one-out means, the raw end states and their feature scales."""
     refs_JD = (states_JD - mean_D) / sd_D
     others_JD = (refs_JD.sum(0, keepdim=True) - refs_JD) / max(len(refs_JD) - 1, 1)
     return refs_JD, others_JD, states_JD, sd_D
 
 
 class _PairedBanks:
-    """One bank per try, plus an absent bank when a same-answer peer and a foil exist.
-    Keep the sampled banks and their category coordinates fixed across all positions.
-    """
+    """Exclude the query. If a matching peer exists, choose a different category uniformly among those present.
+    The common bank excludes the query and both chosen categories. Let k be the smaller of the two peer counts.
+    Add k random matching peers to one copy and k peers of the chosen alternative to the other, without replacement.
+    Keep the pair fixed across positions and average its losses per prefix. Use the full peer bank when no pair exists
+    or when singleton skipping is enabled, k is one and the common bank is empty."""
     def __init__(self, categories_J, rng, device, skip_singleton_pairs=False):
         size = len(categories_J)
         present_JJ = ~np.eye(size, dtype=bool)
@@ -221,7 +233,7 @@ class _PairedBanks:
             other = np.flatnonzero(categories_J == foil)
             k = min(len(same), len(other))
             common = present_JJ[j] & (categories_J != answer) & (categories_J != foil)
-            # Draw before the fallback so later tries keep the same sampled references.
+            # Drawing even for a skipped pair keeps samples for subsequent tries independent of the skip setting.
             kept_same = rng.choice(same, k, replace=False)
             kept_other = rng.choice(other, k, replace=False)
             if skip_singleton_pairs and k == 1 and not common.any():
@@ -235,7 +247,7 @@ class _PairedBanks:
         self._paired = torch.tensor(paired_J, device=device)
 
     def views(self, own_N):
-        """Point rows, forecast-history keys, peer masks, and rows with a second view."""
+        """Return point rows, keys for tracking each bank's forecasts, peer masks, and point rows with two banks."""
         extra = torch.where(self._paired[own_N])[0]
         rows = torch.cat([torch.arange(len(own_N), device=own_N.device), extra])
         keys = torch.cat([own_N, own_N[extra] + len(self._paired)])
@@ -250,7 +262,6 @@ class _PairedBanks:
 
 
 def peer_cosines(centered_D, centered_JD):
-    """Cosines of already centred, spread-scaled peer geometry."""
     return F.normalize(centered_JD, dim=-1) @ F.normalize(centered_D, dim=-1)
 
 
@@ -260,7 +271,9 @@ def _bank_cosines(points_PD, centered_PJD):
 
 
 def future_log_weights(points_ND, keys_ND):
-    """One distribution per try over all other rows, in input order. Inputs share try identities."""
+    """Return N by (N-1) log probabilities. For each query, centre the point on its peer points and the keys
+    on the peer keys. Apply log-softmax to their cosines divided by 0.2. Columns follow input order with the
+    query itself removed, so points and keys must have the same try order."""
     n = len(points_ND)
     others = ~torch.eye(n, dtype=torch.bool, device=points_ND.device)
     peer_keys_NKD = keys_ND.expand(n, -1, -1)[others].reshape(n, n - 1, -1)
@@ -270,12 +283,11 @@ def future_log_weights(points_ND, keys_ND):
 
 
 def peer_scores(point_D, peers_ND, refs_JD, spreads, membership_CJ):
-    """Score one query against compact point and reference banks in ascending try order."""
+    """Return mean cosine per answer category, peer counts, and one minus the highest represented category score."""
     def centred(states, bank, spread):
         origin_D = bank[0]
         relative = bank - origin_D
-        # Add the short bank in try order on every device. Cancel the raw sum before
-        # division: rounding 1/K first can give an exact peer mean a nonzero direction.
+        # Subtract the sum before dividing so rounding the reciprocal cannot give a peer mean a spurious direction.
         total_D = sum(relative.unbind()[1:], relative[0])
         delta = len(bank) * (states - origin_D) - total_D
         return (delta / len(bank)) / spread
@@ -317,9 +329,8 @@ def _peer_group_terms(states_ND, owner_N, selected_N, position, refs, category_J
 
 def group_terms(states_ND, owner_N, selected_N, position, refs, category_J, mean_D, sd_D,
                 direction=None, centres=None, peers=None, peer_match=False):
-    """Named scores, counts, targets, log positions and the optional unseen feature.
-    Select points by mask, or by row indices with one explicit peer mask per view.
-    """
+    """Return category scores, counts, target indices, log positions and an optional unmatched-answer feature.
+    Select points with a mask or with row indices and a peer mask for each selection."""
     if peer_match:
         return _peer_group_terms(states_ND, owner_N, selected_N, position, refs, category_J, sd_D, peers)
     reference_JD, others_JD, raw_JD, reference_sd_D = refs
@@ -336,7 +347,7 @@ def group_terms(states_ND, owner_N, selected_N, position, refs, category_J, mean
     else:
         size_P1 = peer_PJ.sum(1, keepdim=True)
         centre_PD = (peer_PJ @ reference_JD) / size_P1
-        # A singleton is its own centre. Its named cosine is identically zero, including its gradient.
+        # A single reference equals its centre, so its centred cosine and its gradient are zero.
         centered_PJD = (reference_JD[None] - centre_PD[:, None]).masked_fill((size_P1 == 1)[:, :, None], 0.)
     cosine_PJ = _bank_cosines(centered_PD, centered_PJD)
 
@@ -362,12 +373,10 @@ def group_terms(states_ND, owner_N, selected_N, position, refs, category_J, mean
 
 
 def pair_margins(states_ND, owner_N, eligible_N, reference_JD, category_J, mean_D, sd_D):
-    """Two-prefix assignment margins at one position (the rule of scripts/tmp_ssl-diag/two_prefix_screen.assignment).
-
-    For every pair of eligible points whose tries i, j end on different answers A, B: both tries leave the centring and
-    the reference bank, and D = s_i(A) - s_i(B) + s_j(B) - s_j(A), where s_x(c) is the mean cosine of x's centred state
-    with the bank's centred references of category c. D > 0 favours the right assignment. Pairs need a third point for
-    the centre and both answers in the bank. Returns the pairs' try indices (smaller first) and their margins."""
+    """For tries i and j with answers A and B, return (i, j) and s_i(A) - s_i(B) + s_j(B) - s_j(A).
+    Each s is a mean centred cosine. The two eligible tries must have different answers. Both leave the prefix
+    centre and the reference bank, so a third prefix and references for both answers must remain. Return each pair
+    with the smaller try index first. A positive margin favours the correct assignment, and zero is a tie."""
     rows_E = torch.nonzero(eligible_N).flatten()
     empty = torch.zeros(0, 2, dtype=torch.long, device=states_ND.device), states_ND.new_zeros(0)
     if len(states_ND) < 3 or len(rows_E) < 2:
@@ -404,17 +413,21 @@ def pair_margins(states_ND, owner_N, eligible_N, reference_JD, category_J, mean_
 
 @dataclass
 class PassResult:
+    """Each record gives the cache row, distance bin, adapted loss and adapter-off loss (NaN for an omitted read).
+    Losses here are hard answer-category cross-entropies. Count tokens to the recorded first written answer, or to
+    the retained prefix endpoint T1 when that position is missing.
+    Auxiliary losses and comparison counts are separate totals so they can be pooled across problems."""
     records: list = field(default_factory=list)
     tokens: int = 0
     aux_sum: float = 0.
     aux_n: int = 0
     copy_sum: float = 0.
-    sums: dict = field(default_factory=dict)  # diagnostics of the chunk and pair arms, summed over points or pairs
+    sums: dict = field(default_factory=dict)
     timings: dict = field(default_factory=dict)
     drift: tuple | None = None
-    centre_totals: torch.Tensor | None = None  # rows for points and references, each ending in its count
+    centre_totals: torch.Tensor | None = None  # Rows for points and references end in their sample counts.
     mismatch_totals: torch.Tensor | None = None
-    shift_totals: torch.Tensor | None = None  # prefix/reference rows: weighted penalty, count, summed shift vector
+    shift_totals: torch.Tensor | None = None  # Each row holds a penalty, a count and a summed shift.
 
     def add_shift(self, row, penalty, mean_D, count):
         totals = self.shift_totals[row]
@@ -434,7 +447,7 @@ class PassResult:
 
 
 def _pair_reads(weight_P, earlier_P, later_P, suffix=''):
-    """Weighted sums over pairs: their count, the margin change, and right assignments at both ends (a tie is half)."""
+    """Sum pair weights, weighted margin changes and weighted correct assignments at each endpoint. Ties count half."""
     right = lambda d_P: (d_P > 0).to(d_P.dtype) + 0.5 * (d_P == 0).to(d_P.dtype)
     reads = dict(pair_n=weight_P.sum(), pair_move=((later_P - earlier_P) * weight_P).sum(),
                  pair_right_a=(right(earlier_P) * weight_P).sum(), pair_right_b=(right(later_P) * weight_P).sum())
@@ -447,13 +460,13 @@ def _state_total(states_ND, mean_D, sd_D):
 
 
 def _mean_shift(states_ND, frozen_ND, sd_D):
-    """Mean adapter change per feature, in frozen standard deviations."""
+    """Return the mean change from adapter-off states per feature, in units of frozen standard deviation."""
     off_ND = torch.as_tensor(frozen_ND, device=states_ND.device, dtype=torch.float32)
     return (states_ND - off_ND).mean(0) / sd_D
 
 
 class Pass:
-    """One problem, with each position graph freed before reading the next."""
+    """Compute losses for one problem at a time and release each position's graph before reading the next."""
     def __init__(self, data, encoder, tries, refs_mode, xmu, xsd, amu, asd,
                  marks=None, beta=0., k=5, boundary='full', aux=None, aux_k=4,
                  aux_w=1., force_td=False, stream_prompt=True, stream_cue=False,
@@ -522,9 +535,11 @@ class Pass:
         return on, off
 
     def _targets(self, own, tgt, logits, future, t, mask):
-        """Self-prediction targets. Each try's later forecasts are cached nearest first as (position, probabilities,
-        before its first answer). The target averages the nearest k; with `reach` offsets (in positions) it averages
-        the forecasts at those offsets instead, when those and the nearest k offsets all lie before the first answer."""
+        """Visit positions from last to first. Each try and bank keeps its own later forecasts, nearest first.
+        With a later forecast, return (one_hot(answer) + beta * mean(later)) / (1 + beta) and weight 1 + beta.
+        Average up to k available forecasts. Substitute reach offsets only when every requested offset and every
+        one of the next k grid positions is cached before the first answer. All target forecasts are detached.
+        Without a later forecast, return the hard target with weight 1 for boundary 'one' or 1 + beta for 'full'."""
         targets, weights = [], []
         with torch.no_grad():
             for row, j in enumerate(own):
@@ -544,6 +559,11 @@ class Pass:
         return torch.stack(targets), torch.tensor(weights, device=logits.device)
 
     def _aux_loss(self, H, own, mask, t, refs, cats, ro, logits, future, result):
+        """Predict a residual dH = (((H - xmu) / xsd) @ A @ B) * xsd. Use H + dH with the current references
+        and fixed readout parameters. Evaluate the logits at the target's later token position.
+        For each eligible row, target the detached aux_k-th available later forecast for its try, or the farthest
+        available if fewer exist. Return aux_w times the summed cross-entropy over rows with a target.
+        """
         targets, times, has = [], [], []
         with torch.no_grad():
             probs = torch.softmax(logits, -1)
@@ -572,9 +592,9 @@ class Pass:
         return self.aux_w * losses.sum()
 
     def _latent_loss(self, H, own, mask, t, result):
-        """latent_w times the mean, over the try's stored later points up to k positions ahead, of 1 - cos(predicted,
-        later projection). Later projections are stop-gradient; only points before the try's first answer are stored.
-        The aux fields log this loss per eligible point, copy_sum the same loss for copying the current projection."""
+        """Sum latent_w times each point's mean cosine distance to detached projections up to k grid steps later.
+        Use only points before the try's first answer. aux_sum sums the unweighted mean distances per eligible
+        point. copy_sum uses the current projection as the prediction on exactly those points."""
         z_PK = self.latent.project(centred_points(H, *self.stats[:2]))
         predicted_PK = self.latent.predict(z_PK)
         total = 0.
@@ -593,8 +613,7 @@ class Pass:
         return total
 
     def _frozen_targets(self, problem, groups, pos, dev):
-        """For the chunk arm: each try's frozen peer directions, unit_JJD[try, peer], and every loss point's frozen
-        cosines with them, scores[position][try]. Frozen cue states and references come from the saved cache."""
+        """Return frozen reference directions for each try and the cosine of each eligible point with each direction."""
         xmu, xsd, amu, asd = self.stats
         frozen_JD = torch.tensor(self.data.states_ND[problem.reference_rows_J].astype(np.float32), device=dev)
         reference_JD, others_JD = std_refs(frozen_JD, amu, asd)[:2]
@@ -611,20 +630,20 @@ class Pass:
         return unit_JJD, scores
 
     def _chunks_alone(self, scores):
-        """Read-alone cue states of every chunk the chunk loss will use: (try, start) -> state, for the starts whose
-        try has loss points at both ends of the stretch."""
+        """Map (try, start) to the isolated chunk's cue state when both endpoints have a loss."""
         keys = [(owner, t) for t in scores for owner in scores[t] if owner in scores.get(t + self.chunk_span, {})]
         chunks = [self._responses[self._try_ids[owner]][t:t + self.chunk_span] for owner, t in keys]
         return dict(zip(keys, self.encoder.read_alone(chunks))) if keys else {}
 
     def _chunk_loss(self, H, own, mask, t, result):
-        """chunk_w times, summed over the loss points whose try has a loss point chunk_span tokens later: the mean
-        over peers of [(predicted cosine - later frozen cosine) / 0.1]^2. The prediction is the chunk predictor's
-        state from this point's adapted unit state and the tokens written in between; cosines are taken with the
-        try's frozen peer directions. Gradient reaches this point's cue state and the predictor only.
-        Logged without gradient, on the positions with at least two such points (so that every read uses the same
-        points): the real chunk, copying the state, the chunk of another try (rolled by one among the points), and
-        the chunk alone (state zeroed, an input ablation). At evaluation the same reads are logged with no loss."""
+        """Use tries with loss points at t and t + chunk_span. Compare the predicted unit state and the later
+        frozen cue state against the same frozen peer reference directions. Divide each cosine difference by 0.1,
+        square it and average over peers. Sum over points and scale by chunk_w. Gradients enter the predictor
+        and the current adapted states. The targets and chunk inputs stay frozen.
+
+        At positions with two or more eligible rows, score four predictions on the same rows. real uses the try's
+        chunk, copy keeps its current state, swap takes the chunk from the preceding row (wrapping at the start),
+        and only uses the real chunk with a zero state. Evaluation records these errors without applying a loss."""
         unit_JJD, scores = self._frozen
         later = scores.get(t + self.chunk_span, {})
         rows = [row for row in torch.nonzero(mask).flatten().tolist() if int(own[row]) in later]
@@ -652,7 +671,7 @@ class Pass:
         return self.chunk_w * loss_P.sum()
 
     def _earlier_margins(self, handles, references, groups, pos, position, cats):
-        """For the pair arm: detached two-prefix margins at an earlier position, by pair of tries."""
+        """Return earlier assignment margins keyed by try pair, detached from the gradient graph."""
         if position not in groups:
             return {}
         group = groups[position]
@@ -666,17 +685,18 @@ class Pass:
         return {tuple(pair): float(margin) for pair, margin in zip(pairs_P2.tolist(), margin_P)}
 
     def _pair_loss(self, H, own, mask, refs, cats, earlier, result):
-        """pair_w n softplus(-[(1 - pair_k) D_a + pair_k D_b]) averaged over the pairs that have a margin at both ends
-        of the stretch; n is the number of distinct tries in those pairs. D_a is a stored number from the earlier
-        position, so only the later margin D_b carries gradient (to this position's cue states and the references).
-        Logged: pairs, the mean change D_b - D_a, the share of right assignments at both ends (a tie counts half),
-        and the same over the pairs whose two tries have different grades."""
+        """Average softplus(-((1-k) * earlier + k * later)) over pairs with both margins, where k is pair_k.
+        Scale by pair_w times the number of distinct tries. Only the later margin carries gradients, through
+        prefix and reference states. Report the mean change and shares of correct assignments at both endpoints
+        for all pairs and for pairs with different grades. Each tie contributes half a correct assignment."""
         pairs_P2, later_P = pair_margins(H, own, mask, refs[0], cats, *self.stats[:2])
         keep = [n for n, pair in enumerate(pairs_P2.tolist()) if tuple(pair) in earlier]
         if not keep:
             return 0.
         pairs_P2, later_P = pairs_P2[keep], later_P[keep]
-        earlier_P = torch.tensor([earlier[tuple(pair)] for pair in pairs_P2.tolist()], device=H.device, dtype=later_P.dtype)
+        earlier_P = torch.tensor(
+            [earlier[tuple(pair)] for pair in pairs_P2.tolist()], device=H.device, dtype=later_P.dtype
+        )
         loss = F.softplus(-((1 - self.pair_k) * earlier_P + self.pair_k * later_P)).mean()
         with torch.no_grad():
             different_P = (self._grades[pairs_P2[:, 0]] != self._grades[pairs_P2[:, 1]]).to(later_P.dtype)
@@ -743,7 +763,7 @@ class Pass:
         ends = Aon = Aoff = None
         if self.refs_mode == 'adapted':
             if want_on:
-                # The references take gradients from every position; they go back through the text once.
+                # Accumulate reference gradients across positions before backpropagating through the text once.
                 ends = self.encoder.cue([(on[int(i)], None) for i in rows], adapter=self.cue_mode, grad=grad)
                 Aon = ends.detach().requires_grad_(True) if grad else ends
             if ro_off is not None:
@@ -809,13 +829,17 @@ class Pass:
         return result
 
     def _future_term(self, bank, points, owners, refs, handles, t, result, grad):
+        """Use the later ordinary states (read without a cue) as both queries and keys for the target distribution
+        over peers. Forecast it from current cue states using answer references or later ordinary states as keys.
+        On eligible rows the cross-entropy replaces the hard answer loss. With keys 'none', drop the hard loss
+        and only measure the forecast against ordinary keys. Uniform and target entropy use the same bank."""
         rows, plain = bank
         ordinary = torch.as_tensor(plain, device=points.device, dtype=torch.float32)
         log_label = future_log_weights(ordinary, ordinary)
         label = log_label.exp()
         keys = refs[0][owners[rows]] if self.future_keys == 'answer' else ordinary
         if self.future_keys == 'none':
-            points = points.detach()  # Both keys and labels are frozen. Only measure this forecast.
+            points = points.detach()
 
         def forecast(cues):
             logp = future_log_weights((cues - self.stats[0]) / self.stats[1], keys)
@@ -825,7 +849,7 @@ class Pass:
         result.add(future_n=len(rows))
         if grad and self.future_keys == 'none':
             result.add(future_on=ce.sum())
-            return 0.  # Remove the eligible hard loss without replacing it.
+            return 0.  # These rows contribute no replacement loss.
         if not grad:
             queries = [(handles[self._try_ids[j]], t) for j in owners[rows].tolist()]
             off = self.encoder.cue(queries, adapter='off')
@@ -834,8 +858,10 @@ class Pass:
                        future_entropy=_soft_cross_entropy(label, log_label).sum())
         return ce
 
-    def _position(self, handles, references, ids, own, mask, t, cats, readout,
-                  grad, norm, future, result, adapter=None, earlier=None, banks=None, point_rows=None, future_bank=None):
+    def _position(
+        self, handles, references, ids, own, mask, t, cats, readout, grad, norm, future, result,
+        adapter=None, earlier=None, banks=None, point_rows=None, future_bank=None
+    ):
         mode = self.cue_mode if adapter is None else adapter
         states_BD = self.encoder.cue([(handles[i], t) for i in ids], adapter=mode, grad=grad)
         if grad and result.centre_totals is not None:
@@ -860,7 +886,7 @@ class Pass:
                     total = total + penalty
                 (total / norm).backward()
             elif adapter is None and self.chunk is not None:
-                self._chunk_loss(H, own, mask, t, result)  # evaluation: the matched reads only
+                self._chunk_loss(H, own, mask, t, result)
         return losses.detach()
 
     def _tick(self):

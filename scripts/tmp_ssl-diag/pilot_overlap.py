@@ -1,7 +1,11 @@
-"""Audit pilot candidates and retained prompts against one reader's exclusion record.
+"""Check prompts for overlap with training data for a reader, which forecasts answer categories from an appended prompt.
+Count shared prompt IDs and training groups before exclusions, after exclusions and after the training length limit.
+For each retained prompt, report its maximum training-set similarity: shared word trigrams divided by their union.
+List pairs above 0.3 as written or above 0.5 with numbers masked. These lists identify possible overlaps for
+inspection. They do not change the selected IDs. The digest identifies the final IDs in dataset order.
 
-Run as a CPU job with OUT_JSON CHECKPOINT_PT READER_TRAINING_LIST_JSON.
-Similarity lists are candidates for human review. They do not add exclusions.
+Usage: python scripts/tmp_ssl-diag/pilot_overlap.py OUT_JSON CHECKPOINT_PT READER_TRAINING_LIST_JSON
+       [--override SETTING]
 """
 import argparse
 import json
@@ -32,7 +36,6 @@ def counts(ids, table, trained, held_out, groups):
 def similarities(table, left, trained):
     result = {}
     for kind, masked, threshold in [("as written", False, .3), ("numbers masked", True, .5)]:
-        # similar_pairs uses shingles for both sides and returns every pair above the threshold.
         largest, pairs = similar_pairs(table, left, sorted(trained), masked, threshold)
         result[kind] = {
             "largest similarity per prompt": dict(zip(left, largest.tolist())),

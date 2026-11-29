@@ -1,11 +1,12 @@
-"""Hidden states at branch points -> one safetensors file per rollout chunk, plus one parquet index. Any number of jobs
-share the chunks through claim files (states/<chunk>.claim); resumable.
+"""Extract final normalized hidden states before and after each candidate token at a branch point.
+For branch token t at absolute position pos = prompt_len + t, h_v[i] is the state at pos - 1. It predicts token t
+from the prefix. h_q[i,j] is the state at pos after consuming actions[j]. Candidate zero uses the original try,
+a sampled response. Each replacement needs a separate forward through the prefix with the replacement appended.
+Each chunk's safetensors file holds h_v and h_q. In index.parquet, states gives the relative file path and row
+gives the zero-based offset into both tensors.
 
-For a branch row (pos = prompt_len + t, see rollout.py):
-  h_v[i]    = state at pos - 1 of the trace = h(s_t): it predicts pi(.|s_t), so it is the input for V(s_t).
-  h_q[i, j] = state at pos with input token actions[j] = h(s_t, a) (j = 0: sampled a_t, j >= 1: a'_j): input for Q(s_t, a).
-States are post-norm last-layer, bf16 (hidden.states_at). N = branch rows, A = actions, D = hidden size, B/L/P as in hidden.py.
-"""
+N branch rows, A candidates, D hidden features, B batch rows, L padded tokens, P requested positions per row.
+Usage: python -m shape_rl.encode ablation=NAME [Hydra overrides]"""
 import os
 import time
 from collections import defaultdict
@@ -23,8 +24,8 @@ CHUNKS = "s[0-9][0-9][0-9]_c[0-9][0-9][0-9].parquet"
 
 
 def requests(rows: pd.DataFrame, traces: pd.DataFrame):
-    """Forward passes for one chunk: each trace once (h_v, h_q[:, 0]) and each (row, a') once (h_q[:, j>=1]).
-    -> [(token_ids, [(position, row, j)])], j = -1 marks h_v."""
+    """Return token sequences and (position, row, slot) indices. Slot -1 precedes the token, slot 0 follows the sampled
+    token, and positive slots follow its replacements."""
     seq = dict(zip(traces.trace_id, traces.token_ids))
     at_trace, reqs = defaultdict(list), []
     for i, r in enumerate(rows.itertuples()):
@@ -34,7 +35,9 @@ def requests(rows: pd.DataFrame, traces: pd.DataFrame):
 
 
 def chunk_states(model, rows, traces, batch_tokens, device, beat=lambda: None):
-    """-> h_v [N, D], h_q [N, A, D] (bf16, CPU). Length-sorted, right-padded batches of <= batch_tokens tokens; beat() per batch."""
+    """Return CPU bfloat16 states before each action (N, D) and after each candidate (N, A, D).
+    Batch by sequence length, charging the right-padded width of every row to batch_tokens. A single longer
+    sequence runs alone. Call beat after each batch so its chunk claim stays live."""
     reqs = requests(rows, traces)
     N, A, D = len(rows), len(rows.actions.iloc[0]), final_norm(model).weight.shape[0]
     h_v_ND, h_q_NAD = torch.empty(N, D, dtype=torch.bfloat16), torch.empty(N, A, D, dtype=torch.bfloat16)
@@ -66,8 +69,7 @@ def chunk_states(model, rows, traces, batch_tokens, device, beat=lambda: None):
 
 
 def write_index(out):
-    """index.parquet = every branch row + (states file, row offset). Written once the chunk set is final (every rollout shard
-    done, or rollout/STOP: the dataset was cut at a deadline after the rollout jobs ended) and every chunk has states."""
+    """Index each branch row by tensor file and row offset once rollout collection ends and every chunk has states."""
     chunks = sorted((out / "rollout").glob(CHUNKS))
     final = (out / "rollout" / "STOP").exists() or len(list((out / "rollout").glob("s*.done"))) >= OmegaConf.load(out / "config.yaml").num_shards
     if (out / "index.parquet").exists() or not final or not all((out / "states" / f"{f.stem}.safetensors").exists() for f in chunks):
@@ -79,7 +81,7 @@ def write_index(out):
 
 
 def claim(path, stale_s=300):
-    """Exclusive claim on a chunk; a claim older than stale_s (a preempted job) is taken over."""
+    """Claim the chunk unless another worker holds a claim refreshed within stale_s seconds."""
     try:
         os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
         return True
@@ -91,7 +93,7 @@ def claim(path, stale_s=300):
 
 
 def encode_pending(cfg, out, model, device):
-    """Encode every chunk that has no states and no live claim. -> model, number done."""
+    """Return the reusable model and number of newly encoded chunks. Load the model only after claiming work."""
     n = 0
     for f in sorted((out / "rollout").glob(CHUNKS)):
         dst, lock = out / "states" / f"{f.stem}.safetensors", out / "states" / f"{f.stem}.claim"
@@ -110,7 +112,7 @@ def encode_pending(cfg, out, model, device):
 
 
 def run(cfg):
-    """encode.follow: keep encoding new chunks while the rollout runs, until rollout/STOP exists (then a last pass)."""
+    """In follow mode, check for new chunks until the stop marker appears and process pending chunks once more."""
     paths.guard(cfg)
     out = paths.run_dir(cfg)
     assert OmegaConf.load(out / "config.yaml").model.path == cfg.model.path, "encode with the rollout's model"

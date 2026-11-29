@@ -1,4 +1,6 @@
-"""Sample values on live policy token prefixes. N tries, T completion tokens, C continuations per point."""
+"""Sample continuations from a prefix, a sampled response cut at a token position, to estimate its chance of success.
+N sampled responses (tries), T completion tokens, C continuations per position. Grade each prefix plus its new
+suffix by its first nonempty boxed answer, even when the try reaches the token cap."""
 import hashlib
 import json
 import os
@@ -17,17 +19,14 @@ DIAGNOSTIC_POSITION = 512
 
 
 def point_seed(branch_seed, training_seed, step, row, position):
-    # vLLM derives child c's seed as this request seed + c.
+    # The engine offsets the request seed by the continuation index.
     key = f"sampled-credit/{branch_seed}/{training_seed}/{step}/{row}/{position}".encode()
     return int.from_bytes(hashlib.blake2b(key, digest_size=8).digest(), "little") >> 1
 
 
 def diagnostic_eligible(ids, grader, cap):
-    """Eligibility uses only the first 512 tokens and the configured cap, including flat groups.
-
-    A try must reach token 512 without a stop token or a complete nonempty box in those tokens.
-    The cap must leave room for a continuation. An unfinished box is eligible.
-    """
+    """Use only the first 512 tokens to test for a stop token or a complete nonempty box.
+    Require all 512 tokens and room under the cap for a continuation, regardless of the group's rewards."""
     prefix = ids[:DIAGNOSTIC_POSITION]
     if cap <= DIAGNOSTIC_POSITION or len(prefix) < DIAGNOSTIC_POSITION or any(t in grader.stops for t in prefix):
         return False
@@ -35,7 +34,8 @@ def diagnostic_eligible(ids, grader, cap):
 
 
 def credit_positions(obs, rule, grid, target, window):
-    """Return complete ends before the box and the number of text scans ending inside a display."""
+    """Return scored prefix lengths strictly before the first box or response end, and count scans ending in open
+    displays."""
     starts = [start for start, _, _ in obs["boxes"]]
     if rule == "fixed":
         return [fixed_ends(start, grid) for start in starts], 0
@@ -44,7 +44,7 @@ def credit_positions(obs, rule, grid, target, window):
     positions = []
     open_displays = 0
     for ids, start in zip(obs["completion_ids"], starts, strict=True):
-        # At 'start' the try has already reached the box boundary or its terminal length.
+        # A scored prefix must end strictly before the first box or the end of the try.
         prefix = ids[:max(0, start - 1)].tolist()
         cuts = list(stretch_boundaries(prefix, tokenizer, rule, target, window))
         positions.append([cut.end for cut in cuts if cut.kind != "fragment"])
@@ -53,13 +53,15 @@ def credit_positions(obs, rule, grid, target, window):
 
 
 def _outcome(ids, score, reason, grader):
-    return dict(score=score, total_length=len(ids), has_box=_first_box(grader.tokenizer, ids, grader.stops)[2] is not None,
-                finish_reason=reason if reason in ("stop", "length") else "unknown")
+    return dict(
+        score=score, total_length=len(ids), has_box=_first_box(grader.tokenizer, ids, grader.stops)[2] is not None,
+        finish_reason=reason if reason in ("stop", "length") else "unknown"
+    )
 
 
 def _calibration_row(obs, i, first_row, original, cap, restarts, scores, outputs, reward):
     grader = obs["first_box_grader"]
-    # Pinned TRL drops the original finish reason. This pilot stops on EOS IDs or the token cap.
+    # The original completion lacks finish metadata. Infer only stops and token-limit finishes.
     if original[-1] in grader.stops:
         reason = "stop"
     elif len(original) == cap:
@@ -76,8 +78,14 @@ def _calibration_row(obs, i, first_row, original, cap, restarts, scores, outputs
 
 
 def save_calibration(rows, output_dir, update, rank):
+    """Write one JSON line per eligible diagnostic try. original and draws report first-box score, box presence,
+    full response length in tokens and finish reason. trainer_reward is the reward used for the original update.
+    Group by prompt_id across processes to compare the original and restarted tries at the same prefix."""
     job = os.getenv("SLURM_JOB_ID")
-    attempt = f"slurm/{job}/{os.getenv('SLURM_RESTART_COUNT', '0')}" if job else f"process/{psutil.Process().create_time()}"
+    attempt = (
+        f"slurm/{job}/{os.getenv('SLURM_RESTART_COUNT', '0')}" if job
+        else f"process/{psutil.Process().create_time()}"
+    )
     directory = Path(output_dir) / "calibration"
     directory.mkdir(exist_ok=True)
     path = directory / f"update_{update:05d}_rank_{rank}.jsonl"
@@ -93,12 +101,12 @@ def save_calibration(rows, output_dir, update, rank):
 
 
 def sample_values(obs, first_row, draw_n, positions, draws, seed, diagnostic, rewards_n):
-    """Sample credit boundaries and one eligible diagnostic prefix per try in one engine call per rank.
-
-    Diagnostic draws reuse matching credit-grid requests. Missing diagnostics include flat groups.
-    Return credit half-means, paired calibration rows, counts and FLOPs. Diagnostic-only points never enter credit.
-    FLOPs count prompt, prefix and continuation per draw, conservatively ignoring prefix-cache reuse.
-    """
+    """Return two success rates from disjoint draws at each scored position, calibration rows, counts and FLOPs.
+    Each half maps prefix length to the fraction correct in half the draws for one try. A diagnostic-only prefix
+    contributes a calibration row even in a constant-reward group, and never enters either credit map.
+    Counts give credit positions, diagnostic positions, diagnostic-only positions, distinct requested positions,
+    draws, generated tokens, repeated input tokens and engine seconds, in order. FLOPs charge the prompt,
+    prefix and continuation for each draw without a discount for cached prefixes."""
     from vllm import SamplingParams
 
     generation = obs["generation"]
@@ -116,13 +124,17 @@ def sample_values(obs, first_row, draw_n, positions, draws, seed, diagnostic, re
     credit_points = {(i, t) for i, ends in enumerate(positions) if draw_n[i] for t in ends}
     diagnostic_points = set()
     if diagnostic:
-        diagnostic_points = {(i, DIAGNOSTIC_POSITION) for i, ids in enumerate(completions)
-                             if diagnostic_eligible(ids, grader, cap)}
+        diagnostic_points = {
+            (i, DIAGNOSTIC_POSITION) for i, ids in enumerate(completions)
+            if diagnostic_eligible(ids, grader, cap)
+        }
+
     points = sorted(credit_points | diagnostic_points)
     requests = [{"prompt_token_ids": prompts[i] + completions[i][:t]} for i, t in points]
     params = [SamplingParams(**dict(decoding, n=draws, max_tokens=cap - t, logprobs=None, detokenize=False,
                                     seed=point_seed(seed, obs["training_seed"], obs["step"], first_row + i, t)))
               for i, t in points]
+
     start = time.perf_counter()
     outputs = generation.llm.generate(requests, sampling_params=params, use_tqdm=False) if points else []
     seconds = time.perf_counter() - start

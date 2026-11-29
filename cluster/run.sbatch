@@ -1,5 +1,6 @@
 #!/bin/bash
-# Pilot submission: bash cluster/run.sbatch --launch <entry> <launcher options and Hydra overrides>
+# Run a training, evaluation or dataset job in its submission directory.
+# Usage: bash cluster/run.sbatch --launch ENTRY [launcher options] [Hydra overrides]
 #SBATCH --requeue
 #SBATCH --open-mode=append
 #SBATCH --nodes=1
@@ -92,7 +93,7 @@ for package in (shape_rl, credit):
 print(f"pilot kernels: {root / 'src/credit/kernel_table'}", flush=True)
 PY
 fi
-# --no-sync: concurrent jobs must not rewrite the shared .venv (run cluster/setup.sh after dependency changes)
+# Jobs share the environment. Synchronizing dependencies during a run could change another job's packages.
 if [ "$entry" = train ]; then
   uv run "${uv_opts[@]}" accelerate launch --config_file cluster/zero3.yaml --num_processes "$N" \
     -m shape_rl.train train.use_vllm=true "$@"

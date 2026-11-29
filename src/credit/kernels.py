@@ -1,13 +1,9 @@
-"""Fast recurrent-layer kernels (fla) with fixed settings, so every run, rank and resume computes the same bits.
-
-On first use each fla kernel times a few settings and keeps the fastest. Some settings round differently: extracted
-states move by up to 2% and adapter gradients by up to 12%, so the choice must not vary between jobs. kernel_table/
-holds one setting per kernel and input shape, chosen by agreement with float32 (job 63677248,
-anscat/adapter/diag/kernel_table_2026-11-25). fla reads it in fuzzy mode: an exact shape match first, else the entry
-whose key differs only in numbers (the batch count varies with the workload; data types and flags must match).
-verify() raises when a kernel ran with a setting other than the table's; fingerprint() names the kernels a result was
-computed with. CREDIT_KERNEL_TABLE names another table folder for a controlled comparison of kernel settings (the
-kernel replay of 2026-11-26); every other run uses the table beside this file.
+"""Load fixed settings for fast recurrent attention kernels and check the settings used for each input shape.
+On first use a kernel can time several settings. The fastest can vary, and different settings can round the same
+calculation differently. FLA_DIR enables the fast kernels. Their table targets compute capability 9.0 and uses
+settings selected for agreement with float32. CREDIT_KERNEL_TABLE overrides the table beside this module.
+The lookup tries the exact key first. Fuzzy matching allows numeric shape differences, such as the batch size,
+while data types and flags must still match.
 """
 import hashlib
 import os
@@ -19,7 +15,7 @@ FAST = bool(os.environ.get('FLA_DIR'))
 
 
 def setup():
-    """Put fla on the path with the table in force. Call before transformers loads the model code."""
+    """Set the fast kernel search path and table before the model loader imports the kernels."""
     if not FAST:
         return
     loaded = sys.modules.get('fla.ops.utils.cache')
@@ -36,7 +32,7 @@ def setup():
 
 
 def fingerprint():
-    """'torch' for the standard kernels, else a hash of the table."""
+    """Return 'torch' for standard kernels or a digest of the fast kernel table's filenames and contents."""
     if not FAST:
         return 'torch'
     digest = hashlib.sha256()
@@ -53,7 +49,7 @@ def _tuners():
         name = getattr(module, '__name__', '')
         if name == 'fla' or name.startswith('fla.'):
             for value in vars(module).values():
-                for _ in range(4):  # triton.heuristics wraps some autotuners
+                for _ in range(4):  # A heuristics wrapper can hide an autotuner under its fn attribute.
                     if isinstance(value, Autotuner):
                         found[id(value)] = value
                         break
@@ -62,12 +58,10 @@ def _tuners():
 
 
 def verify(forward_only=False):
-    """Raise if any fla kernel ran with a setting other than the one fla's own lookup gives from the table: a kernel
-    or key structure the table lacks falls back to timing, as does a setting the kernel's pruning rejects. Under a
-    process group every rank must call it at the same point; all ranks raise if any rank found such a setting.
-    forward_only: check forward kernels only. The reader inside a policy run calls it this way: the policy's own
-    training step runs backward kernels with key structures the table lacks (fla times them), and no reader state
-    passes through a backward kernel (2026-11-27: the step arm stopped at its second update on this)."""
+    """Raise if a used kernel configuration differs from the table. Set forward_only to skip backward kernels.
+    A missing key or a setting rejected by kernel pruning can trigger timing. Check the setting actually used
+    against the table lookup. A frozen reader needs only forward kernels even when the policy also runs backward.
+    All distributed ranks must call this at the same point so a mismatch reaches every rank."""
     if not FAST:
         return
     import torch

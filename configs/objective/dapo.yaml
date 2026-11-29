@@ -1,10 +1,12 @@
-# DAPO (Yu et al. 2025): clip-higher, dynamic sampling, token-level loss, overlong filtering + soft overlong punishment.
+# Average the loss over tokens, exclude truncated tries from the loss and apply a soft penalty near the length limit.
 defaults: [_base, _self_]
-dynamic_sampling: {max_rounds: 4}  # refill groups with equal correctness from fresh prompts; at most 4 generation rounds a step
+# Refill groups whose tries all have the same correctness score using fresh prompts.
+dynamic_sampling: {max_rounds: 4}  # Include the initial draw in the round limit.
 rewards:
   overlong: {_target_: trl.rewards.get_soft_overlong_punishment, max_completion_len: "${model.max_new_tokens}", soft_punish_cache: 2048}
 trl:
   loss_type: dapo
   scale_rewards: group
+  # Allow a larger upward change in token probability than the lower clipping bound allows downward.
   epsilon_high: 0.28
   mask_truncated_completions: true

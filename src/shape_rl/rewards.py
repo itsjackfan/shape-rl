@@ -1,5 +1,5 @@
-"""Graders. `grade` outcome codes: 1 / 0 = finished response graded by its last \\boxed answer (no box = 0); -1 = truncated
-(outcome unknown). The RL reward (`Correctness`) and the offline labels (rollout.py) both use `grade`."""
+"""Grade responses against reference answers and locate boxed-answer tokens for the training loss. The last-box reward
+requires a stop token, while the first-box reward can score a complete answer even at the token cap."""
 import re
 from functools import lru_cache
 
@@ -7,9 +7,11 @@ from math_verify import parse, verify
 
 
 def _boxed_at(text: str, i: int) -> tuple[int, str] | None:
-    """(end index, argument) of the \\boxed that starts at text[i]: the brace-matched {...} group, or for `\\boxed 5` (no
-    brace) the next run of characters up to white space or `$`, without trailing `.,;`. None if the group is not closed,
-    there is no argument, or `\\boxed` is part of a longer macro name."""
+    """Return the exclusive character end and parsed argument. Braces may enclose an empty string.
+    Return None when the argument syntax cannot be parsed.
+    The caller places i at the start of the box command. A letter immediately after the command makes it part of
+    another macro. Accept nested braces or a whitespace-separated argument ending at whitespace or a dollar sign.
+    For the unbraced form, strip trailing periods, commas and semicolons before computing the end offset."""
     j = i + len("\\boxed")
     if text[j:j + 1].isalpha():
         return None
@@ -21,23 +23,23 @@ def _boxed_at(text: str, i: int) -> tuple[int, str] | None:
             if depth == 0:
                 return e + 1, text[k + 1:e]
         return None
-    if k == j:  # `\boxed` followed by a non-space, non-brace character (for example `\boxed}`): no argument
+    if k == j:
         return None
     arg = re.match(r"[^\s$]*", text[k:]).group(0).rstrip(".,;")
     return (k + len(arg), arg) if arg else None
 
 
 def last_boxed(text: str) -> str | None:
-    """Argument of the last \\boxed (forms: see _boxed_at). None if there is no \\boxed or the last one has no argument."""
+    """Parse the last literal occurrence of \\boxed. Return its argument, or None if the occurrence is absent,
+    invalid or incomplete, even when an earlier box is valid.
+    """
     i = text.rfind("\\boxed")
     b = _boxed_at(text, i) if i >= 0 else None
     return b[1] if b else None
 
 
 def first_boxed(text: str) -> tuple[int, str] | None:
-    """(end index, argument) of the first complete \\boxed answer in text, or None. The first-answer rule (project decision,
-    2026-11-11): a response ends at its first boxed answer and that answer is graded, because the model often keeps
-    writing after it and sometimes repeats the box up to the token cap."""
+    """Return the exclusive character end and argument of the first complete box, or None."""
     i = text.find("\\boxed")
     while i >= 0:
         b = _boxed_at(text, i)
@@ -53,7 +55,8 @@ def _match(gold: str, pred: str) -> bool:
 
 
 def grade(text: str, finished: bool, gold: str) -> int:
-    """1/0 for a finished response by its last \\boxed answer (no box = 0); -1 = truncated (outcome unknown)."""
+    """Return -1 for an unfinished response. Otherwise return 1 if last_boxed yields a correct answer and 0 if
+    it yields an incorrect or missing answer."""
     if not finished:
         return -1
     pred = last_boxed(text)
@@ -61,20 +64,19 @@ def grade(text: str, finished: bool, gold: str) -> int:
 
 
 def stop_ids(tok, model_path) -> set:
-    """Token ids that end a response, as TRL and vLLM use them: the tokenizer's eos + the eos ids of generation_config.json,
-    or of the model config when that file is missing (Qwen3.5-4B: <|im_end|> + <|endoftext|>)."""
+    """Combine the tokenizer and generation end-of-sequence IDs. Fall back to the text configuration for generation
+    IDs."""
     from transformers import AutoConfig, GenerationConfig
 
     try:
         eos = GenerationConfig.from_pretrained(model_path).eos_token_id
-    except OSError:  # no generation_config.json: transformers and vLLM fall back to the model config
+    except OSError:
         eos = AutoConfig.from_pretrained(model_path).get_text_config().eos_token_id
     return {tok.eos_token_id, *(eos if isinstance(eos, list) else [eos])} - {None}
 
 
 class Correctness:
-    """RL reward: 1 if `grade` = 1, else 0 (wrong, no box, or truncated = the completion does not end with a stop id).
-    TRL passes the decoded completion (special tokens skipped) and its token ids."""
+    """Award one if the response ends with a stop token and last_boxed yields a correct answer. Otherwise award zero."""
 
     __name__ = "correctness"
 
@@ -89,7 +91,7 @@ class Correctness:
 
 
 def _first_box(tok, ids, stops):
-    """(content tokens, their text, (box start char, box end char, argument) of the first nonempty box or None)."""
+    """Return the content tokens, decoded text and first nonempty box as (start character, exclusive end, argument)."""
     content = ids[:-1] if len(ids) and ids[-1] in stops else ids
     text = tok.decode(content, clean_up_tokenization_spaces=False)
     for match in re.finditer(r"\\boxed", text):
@@ -100,7 +102,8 @@ def _first_box(tok, ids, stops):
 
 
 def first_answer(tok, ids, stops):
-    """Token offsets (start, exclusive end) and argument of the first nonempty box."""
+    """Return (start token, exclusive end token, argument) for the first nonempty box.
+    If the box is missing, both offsets equal the full response length and the argument is None."""
     from bisect import bisect_left
 
     content, text, box = _first_box(tok, ids, stops)
@@ -118,7 +121,7 @@ def first_answer(tok, ids, stops):
 
 
 def answer_matches(gold, argument):
-    """The historical first-answer grader counts a parser failure as a failed match."""
+    """Treat a parsing or verification exception as an incorrect answer."""
     try:
         return _match(str(gold), argument)
     except Exception:
@@ -130,7 +133,8 @@ def first_grade(gold, argument):
 
 
 class FirstBoxCorrectness:
-    """Share the generation's token boundaries between the reward and the TRL loss."""
+    """Grade the first nonempty box and include tokens through its end in the loss. A missing box uses the full
+    response."""
     __name__ = "correctness"
 
     def __init__(self, model_path):
@@ -147,7 +151,7 @@ class FirstBoxCorrectness:
         return [first_grade(gold, arg) for gold, (_, _, arg) in zip(answer, boxes)]
 
     def grade_ids(self, completion_ids, answer):
-        """The same grade from one decode per try, without the token offsets that only the loss mask needs."""
+        """Grade token sequences without computing the offsets needed for the loss mask."""
         boxes = (_first_box(self.tokenizer, ids, self.stops)[2] for ids in completion_ids)
         return [first_grade(gold, box and box[2]) for gold, box in zip(answer, boxes)]
 

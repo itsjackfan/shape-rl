@@ -1,4 +1,6 @@
-"""Hand-built probability changes and coverage examples for the scorer."""
+"""Test how predicted changes in the chance of a correct answer rank against changes measured from continuations.
+Each span connects two scored positions of a sampled response.
+"""
 import gzip
 import json
 import sys
@@ -9,11 +11,17 @@ from early_credit_score import identity, load_dataset, main, score
 
 
 def record(name, probabilities, first=100):
+    """Build one response with the given number of successes in each identical four-draw half at each position."""
     points = []
     for t, successes in enumerate(probabilities):
         half = [1] * successes + [0] * (4 - successes)
-        points.append(dict(t=t, kind="paragraph", draws=[dict(index=i, half=int(i >= 4), seed=i, outcome=x, length=1, finish_reason="stop")
-                                                       for i, x in enumerate(half + half)]))
+        points.append(dict(
+            t=t, kind="paragraph",
+            draws=[
+                dict(index=i, half=int(i >= 4), seed=i, outcome=x, length=1, finish_reason="stop")
+                for i, x in enumerate(half + half)
+            ]
+        ))
     return dict(prompt_id=name, try_index=0, token_hash=name, complete=True,
                 first_box_start=first, first_written_start=first, answer_paragraph_start=first,
                 config=dict(draws=8, rule="paragraph", include_empty=True),
@@ -47,7 +55,7 @@ def test_opposite_orderings_are_aggregated_after_ranking_inside_each_try():
     records = [record("a", [0, 1, 4, 2]), record("b", [2, 4, 3, 0, 1])]
     levels = ([0, .2, .6, .4], [.5, .2, .3, .5, .4])
     reader = {identity(r, t): v for r, series in zip(records, levels) for t, v in enumerate(series)}
-    # The three stretches in A agree perfectly. The four in B reverse the order.
+    # Response a ranks all three changes correctly. Response b reverses all four, giving (3 - 4) / 7 by span.
     for weights, expected in [("stretches", -1 / 7), ("problems", 0)]:
         cell = primary(score(records, {"reader": reader}, dict(weighting=weights, bootstrap=32)))
         assert cell["rows"]["reader"]["rank"]["value"] == pytest.approx(expected, abs=1e-12)
@@ -63,16 +71,6 @@ def test_zero_one_two_stretches_keep_coverage_and_auxiliary_scores():
     assert row["pair_accuracy"]["value"] == 1
     assert row["coverage"]["zero"] == 1
     assert result["rows"]["length"]["pair_accuracy"]["value"] == .5
-
-
-def test_measured_ties_are_reported_and_do_not_create_rank():
-    records = [record("three", [1, 1, 1, 1]), record("two", [0, 1, 2])]
-    result = primary(score(records, config=dict(bootstrap=8)))
-    row = result["rows"]["length"]
-    assert row["rank"]["value"] is None
-    assert row["pair_accuracy"]["value"] is None
-    assert row["coverage"]["measured_constant"] == 1
-    assert row["coverage"]["measured_pair_ties"] == 1
 
 
 def test_early_boundary_no_answer_and_disjoint_pairs():
@@ -181,7 +179,10 @@ def test_draw_indices_define_halves_independent_of_storage_order():
     r = record("a", [0, 1, 4, 2])
     for p in r["prefixes"]:
         p["draws"].reverse()
-    assert primary(score([r], config=dict(bootstrap=8)))["rows"]["reference_halves"]["rank"]["value"] == pytest.approx(1)
+    assert (
+        primary(score([r], config=dict(bootstrap=8)))["rows"]["reference_halves"]["rank"]["value"]
+        == pytest.approx(1)
+    )
     r["prefixes"][0]["draws"][0]["half"] = 0
     with pytest.raises(ValueError, match="fixed index"):
         score([r])

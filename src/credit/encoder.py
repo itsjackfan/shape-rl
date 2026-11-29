@@ -1,10 +1,14 @@
-"""Frozen text encoder and exact replay. B: batch, L: tokens, D: hidden width, R: rank."""
+"""Read a sampled response up to a token position and append a cue, a short answer prompt, to that prefix.
+Return the cue's final hidden state and replay cached tokens when training low-rank adapters on the text.
+
+B batch size, L tokens, D hidden width, R adapter rank.
+"""
 import os
 
 os.environ.setdefault('PYTORCH_CUDA_ALLOC_CONF', 'expandable_segments:True')
 from . import kernels  # noqa: E402
 
-kernels.setup()  # before transformers imports fla
+kernels.setup()  # The model loader reads the kernel settings at import time.
 
 from functools import partial
 import math
@@ -22,6 +26,8 @@ _TARGETS = {'in_proj_qkv', 'in_proj_z', 'in_proj_b', 'in_proj_a', 'out_proj',
 
 
 class _Adapter(nn.Module):
+    """Add (alpha / rank) B A to the frozen weight on cue tokens and B A with separate factors on stream tokens.
+    The 'both' mode adds both updates. Each B starts at zero, so each adapter initially preserves the base output."""
     def __init__(self, base, rank, alpha):
         super().__init__()
         self.base, self.scale, self.mode = base, alpha / rank, 'off'
@@ -74,7 +80,7 @@ class _Adapter(nn.Module):
 
 
 class _ReplayLayer(nn.Module):
-    """Delegate ordinary forwards; use differentiable kernels for cached singleton replay."""
+    """Use differentiable kernels for a single token that extends a populated cache during backpropagation."""
     def __init__(self, layer):
         super().__init__()
         self.layer = layer
@@ -185,7 +191,7 @@ class Encoder:
 
     @torch.no_grad()
     def total_size(self, group='cue'):
-        """Frobenius size of the group's weight change over all adapted matrices together."""
+        """Return the joint Frobenius norm of the unscaled adapter products B @ A in the group."""
         return float(torch.sqrt(sum(adapter.size(group) ** 2 for adapter in self._adapters)))
 
     def sizes(self):
@@ -241,9 +247,8 @@ class Encoder:
 
     @torch.no_grad()
     def read_alone(self, chunks, batch=32):
-        """Frozen cue states of token chunks read ALONE: each chunk starts from an empty cache at position zero and
-        is followed by the answer cue, adapters off. The reading keeps word order and knows nothing of the text
-        before the chunk (the chunk arm's input)."""
+        """Return one adapter-off cue state per ordered token chunk, in input order. Each chunk starts with an
+        empty cache at position zero, so its state encodes token order without the prompt or earlier response."""
         states = []
         for start in range(0, len(chunks), batch):
             caches = [(self.extend(chunk, None), None) for chunk in chunks[start:start + batch]]
@@ -252,17 +257,17 @@ class Encoder:
 
     def read(self, prompt, response, end, stream=False, stream_prompt=True, grad=False,
              reference=False, chunked=True, positions=None, snapshots=True):
+        """Read through end response tokens. With snapshots enabled, save zero and interior multiples of 256 by default.
+        Explicit positions select snapshots only when both chunking and streaming are off. For a cached cue read,
+        pass a saved position or None for the retained endpoint. The reverse sweep for stream gradients needs snapshots.
+        """
         return _ReadHandle(self, prompt, response, end, stream, stream_prompt, grad,
                            reference, chunked, positions, snapshots)
 
     def cue(self, items, adapter='cue', grad=False):
-        """Cue states of (read handle, position) pairs; position None reads the end of the try.
-
-        With grad, a backward through the result reaches the adapters exactly: through the graph, through
-        each handle's reverse sweep (handle.backward, once, after every read of it), or, for reference reads,
-        by replaying each row. Reference replays put their gradients on the parameters, so use .backward(),
-        not torch.autograd.grad.
-        """
+        """Return one float32 cue state per (handle, response position), in input order. None selects the try's end.
+        In reference mode, call loss.backward() because replay accumulates gradients directly on parameters.
+        For stream training, call each handle's backward() once after all its cue losses have supplied gradients."""
         reference = grad and any(handle._reference for handle, _ in items)
         sweep = grad and any(handle._sweep for handle, _ in items)
         leaves = [[] for _ in items] if sweep else None
@@ -325,7 +330,7 @@ class _ReadHandle:
         return self._final, None if position is None else self._snapshots[position]
 
     def _watch(self, position, leaves):
-        """Keep, for the reverse sweep, the gradient that a backward leaves on the state cached at position."""
+        """Collect cue gradients on cached recurrent states for the reverse sweep through the text."""
         for k, *pair in leaves:
             for slot, leaf in enumerate(pair):
                 leaf.register_post_accumulate_grad_hook(partial(self._keep, position, k, slot))
@@ -348,7 +353,7 @@ class _ReadHandle:
         end = self._end if position is None else position
         with torch.set_grad_enabled(grad and self._stream_prompt):
             cache = encoder._forward(self._prompt, None, 'stream' if self._stream and self._stream_prompt else 'off')
-        # Legacy chunked reference reads use full convolution even without gradients.
+        # Chunked replay requires convolution history even when gradients are disabled.
         for layer in cache.layers:
             if hasattr(layer, 'recurrent_states'):
                 layer.record_past = self._chunked
@@ -368,6 +373,9 @@ class _ReadHandle:
             (state_D * gradient_D).sum().backward()
 
     def backward(self):
+        """Replay one text chunk at a time from the end. Each chunk receives the gradients of its new attention
+        keys and values and its outgoing recurrent states. Add each cue's recurrent gradient at its boundary
+        before passing the result to the previous chunk. Include the prompt when its stream adapter is active."""
         if not self._sweep:
             return
         encoder, final = self._encoder, self._final
@@ -390,8 +398,7 @@ class _ReadHandle:
 
 
 class _Replay(torch.autograd.Function):
-    """Identity on cue states read without a graph. Its backward rebuilds the graph of each row that has a
-    gradient and backpropagates through it, one row at a time (the single-graph reference read)."""
+    """Pass through cue states and rebuild one prefix graph at a time for rows with a nonzero gradient."""
 
     @staticmethod
     def forward(ctx, states_BD, items, adapter):

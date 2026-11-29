@@ -1,13 +1,12 @@
-"""Advantage estimators: one subclass per ablation; each replaces TRL's group-relative advantage.
+"""Estimate per-response and per-token advantages from rewards and prefix values. A prefix is a sampled response
+cut at a token position. The fitted head estimates the mean of the weighted reward after clipping to [0, 1].
+For a binary correctness reward, this is the predicted probability of a correct answer.
 
-Shapes: N = completions in the global batch (all processes, prompt-major: rows g*G .. g*G+G-1 are prompt g's group),
-n = this process's rows (`local`, a slice of N), G = generations per prompt, T = completion width, D = hidden size,
-K = states kept per row for the online head fit, S = step states kept per row (HiddenCluster), Z = projection dim,
-C = k-means clusters (HiddenKMeans).
-State contract (as encode.py): completion token t sits at column P + t of prompt + completion (P = padded prompt width), so
-h_nTD[:, t] = post-norm last-layer state at column P + t - 1 = h(s_t), the input of V(s_t) (the state that predicts r_t).
-rewards_N: weighted reward sum, NaN for an unscorable row (TRL's rule); such rows get advantage 0 and are not fit targets.
-"""
+N global tries, n local tries, b scoring rows, G tries per prompt, T completion tokens, D hidden features,
+K sampled states per try, S retained step starts, Z projection features, C clusters. Rows g*G through (g+1)*G-1
+belong to prompt g. The local slice selects this process's rows from the global weighted rewards.
+With W padded prompt tokens, completion token t occupies column W+t. Its prefix state comes from column W+t-1.
+P in r_PG counts prompt groups. A NaN reward marks an unscorable try."""
 from itertools import pairwise
 
 import torch
@@ -17,7 +16,8 @@ from trl.trainer.utils import nanstd
 
 
 def group_relative(rewards_N, G: int, scale: str = "group"):
-    """TRL's built-in advantage (sum_then_normalize): r - group mean, divided by (group std + 1e-4) if scale == "group"."""
+    """Subtract the prompt group's mean reward. Group scaling also divides by its sample standard deviation plus
+    1e-4."""
     r_PG = rewards_N.view(-1, G)
     a_PG = r_PG - r_PG.nanmean(1, keepdim=True)
     if scale == "group":
@@ -26,8 +26,8 @@ def group_relative(rewards_N, G: int, scale: str = "group"):
 
 
 def gae(r_n, V_nT, mask_nT, lam: float):
-    """Per-token advantage with gamma = 1: A_t = sum_k lam^k delta_{t+k}, delta_t = V_{t+1} - V_t on real tokens and
-    delta_last = r - V_last at the row's last real token (masks are right-padded). lam = 1 gives A_t = r - V_t. Padding -> 0."""
+    """Return A_t = sum_k lam^k delta_(t+k) on right-padded rows, with zero advantage on padding.
+    Use successive value differences for delta and r - V_last for the final token. At lam = 1 this gives r - V_t."""
     m = mask_nT.float()
     rows, last = torch.arange(len(r_n)), (m.sum(1) - 1).clamp(min=0).long()
     delta = (torch.cat([V_nT[:, 1:], V_nT[:, -1:]], 1) - V_nT) * m
@@ -42,8 +42,8 @@ def gae(r_n, V_nT, mask_nT, lam: float):
 
 
 def leader_labels(sim, tau: float):
-    """Greedy leader clustering: in item order, an unlabelled item becomes a leader and takes every unlabelled item with
-    similarity >= tau to it (itself included). -> label = the leader's index, for every item."""
+    """Assign each item to the first leader with similarity at least tau. Each unassigned item becomes a leader in
+    turn."""
     lab = torch.full((len(sim),), -1, dtype=torch.long, device=sim.device)
     for i in range(len(sim)):
         if lab[i] < 0:
@@ -53,10 +53,10 @@ def leader_labels(sim, tau: float):
 
 
 def step_advantage(z_GSD, ok_GS, r_G, tau: float):
-    """Step advantages of one prompt group: cluster the valid step states (cosine >= tau to the leader), then
-    A_S = r - mean r over the cluster's members, or 0 for a cluster whose members all come from one trajectory.
-    -> (A_S_GS, number of clusters, number of clusters shared by >= 2 trajectories)."""
-    items = ok_GS.nonzero()  # (row in group, step)
+    """Visit valid states in row order. A leader claims each unassigned state whose dot product with it is at least tau.
+    Supply unit-length vectors for a cosine threshold. Subtract the cluster's mean reward at each valid step, using
+    zero for clusters from only one try. Return the step advantages and counts of all clusters and shared clusters."""
+    items = ok_GS.nonzero()
     A_S = torch.zeros(ok_GS.shape, device=r_G.device)
     if len(items) == 0:
         return A_S, 0, 0
@@ -72,7 +72,7 @@ def step_advantage(z_GSD, ok_GS, r_G, tau: float):
 
 
 def all_reduce_mean_(params):
-    """Average gradients over processes so that every process keeps the same head."""
+    """Average gradients in place across processes so each process updates the same head."""
     if torch.distributed.is_available() and torch.distributed.is_initialized():
         for p in params:
             if p.grad is not None:
@@ -81,10 +81,10 @@ def all_reduce_mean_(params):
 
 
 class AdvantageEstimator(nn.Module):
-    """Base class. If needs_states, the trainer calls observe(h_bTD, mask_bT, ids_bT) on every sub-batch of the scoring
-    forward (no grad, rows in order) and passes the row-concatenated results as `obs`. forward returns the advantages of
-    this process's rows: (n,) or (n, T). `flops` counts the estimator's own FLOPs on this process; `metrics` are logged
-    under policy/estimator/*."""
+    """For a state-based estimator, observe receives detached final normalized states, token masks and IDs for each
+    scoring sub-batch. The trainer concatenates each returned field in row order before calling forward.
+    Return shape (n,) for a try advantage or (n, T) for token advantages. Report local estimator work in flops
+    and scalar diagnostics in metrics."""
 
     needs_states = False
 
@@ -99,7 +99,7 @@ class AdvantageEstimator(nn.Module):
         raise NotImplementedError
 
     def extra_state(self) -> dict:
-        """State that a requeued job must restore (online heads and their optimizers)."""
+        """Return the estimator state needed to resume training, including any fitted head and optimizer."""
         return {}
 
     def load_extra_state(self, state: dict):
@@ -112,22 +112,25 @@ class ZeroAdvantage(AdvantageEstimator):
 
 
 def mlp(d_in, d_hid, d_out):
-    """The ssl.py head body (also used for the contrastive projection)."""
     return nn.Sequential(nn.Linear(d_in, d_hid), nn.GELU(), nn.Dropout(0.1), nn.Linear(d_hid, d_out))
 
 
 class ClusterReadout(nn.Module):
-    """k-means readout (ssl C3): V(z) = (num + prior) / (den + 1) of the nearest center, a cluster's weighted success rate
-    with one pseudo-count at the prior. num/den: weighted successes and weights per cluster (buffers, no gradient)."""
+    """Estimate success at the nearest center as (weighted successes + prior) / (total weight + 1).
+    The added observation has the prior success rate. The forward pass returns log odds."""
 
     def __init__(self, Z: int, C: int):
         super().__init__()
         for name, shape in (("centers", (C, Z)), ("num", (C,)), ("den", (C,)), ("prior", ())):
             self.register_buffer(name, torch.zeros(shape))
-        self.register_buffer("rescaled", torch.zeros((), dtype=torch.bool))  # HiddenKMeans: offline counts rescaled once
+        self.register_buffer("rescaled", torch.zeros((), dtype=torch.bool))
 
     def assign(self, z):
-        return torch.cdist(z.reshape(-1, z.shape[-1]).float(), self.centers).argmin(1).view(z.shape[:-1])
+        return (
+            torch.cdist(z.reshape(-1, z.shape[-1]).float(), self.centers)
+            .argmin(1)
+            .view(z.shape[:-1])
+        )
 
     def value(self, z):
         return ((self.num + self.prior) / (self.den + 1))[self.assign(z)]
@@ -137,9 +140,7 @@ class ClusterReadout(nn.Module):
 
 
 class ValueHead(nn.Module):
-    """logit P(success | prefix) from a state: standardize with (mu, sd), optional unit-norm projection z = g(h) (the
-    contrastive estimators), then a linear, MLP or k-means (clusters > 0) readout. Same layout as the heads that ssl.py
-    saves (head_seed*.pt)."""
+    """Map a standardized hidden state to a value logit. The optional projection has unit norm."""
 
     def __init__(self, D: int, proj: dict | None, hidden: int, clusters: int = 0):
         super().__init__()
@@ -147,10 +148,14 @@ class ValueHead(nn.Module):
         self.register_buffer("sd", torch.ones(D))
         self.proj = mlp(D, proj["hidden"], proj["dim"]) if proj else None
         d = proj["dim"] if proj else D
-        self.readout = ClusterReadout(d, clusters) if clusters else nn.Linear(d, 1) if hidden == 0 else mlp(d, hidden, 1)
+        self.readout = (
+            ClusterReadout(d, clusters) if clusters
+            else nn.Linear(d, 1) if hidden == 0
+            else mlp(d, hidden, 1)
+        )
 
     def flops_per_item(self) -> float:
-        """Forward FLOPs per state: 2 per weight, plus the squared distances to the centers of a k-means readout."""
+        """Count two operations per parameter and three per center coordinate for distance calculations."""
         f = 2.0 * sum(p.numel() for p in self.parameters())
         return f + 3.0 * self.readout.centers.numel() if isinstance(self.readout, ClusterReadout) else f
 
@@ -163,6 +168,9 @@ class ValueHead(nn.Module):
 
     @classmethod
     def load(cls, path):
+        """Load D, proj, hidden and state_dict, with clusters defaulting to zero. A nonempty proj must contain
+        hidden and dim. The weights must match the specified architecture.
+        """
         spec = torch.load(path, map_location="cpu", weights_only=True)
         head = cls(spec["D"], spec["proj"], spec["hidden"], spec.get("clusters", 0))
         head.load_state_dict(spec["state_dict"])
@@ -170,23 +178,26 @@ class ValueHead(nn.Module):
 
 
 class HiddenValue(AdvantageEstimator):
-    """The proposal's method: a value head V(s_t) on the policy's own last-layer states, used as a per-token baseline.
-    A_t = sum_k lam^k delta_{t+k}, delta_t = V(s_{t+1}) - V(s_t), delta_{last} = r - V(s_last) (GAE, gamma = 1); lam = 1
-    gives A_t = r - V(s_t). combine: "replace" (A = A_value) or "add" (A = group-relative A + omega * A_value).
-    Online fit after each batch: weighted BCE of V on the batch's outcome r (clamped to [0, 1]) at K sampled states per
-    row; `train` = "readout" (the projection stays fixed), "all" or "none". init: a head file from ssl.py, or null
-    (a new head: kind "linear" or "mlp", mu/sd from the first batch)."""
+    """Compute per-token advantages from hidden-state values before fitting the head to this batch's outcomes.
+    Use the value advantage alone or add omega times that advantage to the group-relative advantage.
+    Each scored, nonempty try supplies K prefix states with the same target, its reward clipped to [0, 1].
+    Minimize binary cross-entropy on these states. Missing rewards give zero advantage and supply no fit targets.
+    With train="readout" only the readout learns, "all" fits the entire head, and "none" freezes it.
+    Without an initial head, use the first scoring sub-batch across processes to standardize the features."""
 
     needs_states = True
 
-    def __init__(self, init=None, kind="mlp", hidden=512, train="all", lam=1.0, combine="replace", omega=1.0, scale="group",
-                 lr=1.0e-3, steps=4, tokens=64, seed=0):
+    def __init__(
+        self, init=None, kind="mlp", hidden=512, train="all", lam=1.0,
+        combine="replace", omega=1.0, scale="group",
+        lr=1.0e-3, steps=4, tokens=64, seed=0
+    ):
         super().__init__()
         self.head = ValueHead.load(init) if init else None
         self.kind, self.hidden, self.train_mode, self.lam = kind, hidden, train, lam
         self.combine, self.omega, self.scale, self.lr, self.steps, self.K = combine, omega, scale, lr, steps, tokens
         self.gen = torch.Generator().manual_seed(seed)
-        self.opt, self._pending_opt = None, None  # optimizer state of a requeue, loaded once the head's params exist (_setup)
+        self.opt, self._pending_opt = None, None  # Restore optimizer state after the head exists.
 
     def _params(self):
         if self.train_mode == "readout":
@@ -194,7 +205,7 @@ class HiddenValue(AdvantageEstimator):
         return list(self.head.parameters()) if self.train_mode == "all" else []
 
     def _setup(self, h_bTD, mask_bT):
-        if self.head is None:  # new head: standardize with the first batch's states, pooled over processes
+        if self.head is None:  # Pool the first scoring batch across processes.
             x = h_bTD[mask_bT.bool()].float()
             stats = torch.cat([x.sum(0), (x * x).sum(0), x.new_tensor([len(x)])])
             if torch.distributed.is_available() and torch.distributed.is_initialized():
@@ -218,7 +229,7 @@ class HiddenValue(AdvantageEstimator):
         self.head.eval()
         V_bT = torch.sigmoid(self.head(h_bTD))
         self.flops += self.head.flops_per_item() * float(mask_bT.sum())
-        # K states per row for the online fit, uniform over the row's real tokens (with replacement)
+        # Sample uniformly with replacement from real tokens in each try.
         u = torch.rand(mask_bT.shape[0], self.K, generator=self.gen).to(h_bTD.device)
         n_tok = mask_bT.sum(1, keepdim=True)
         idx = (u * n_tok).long().clamp(max=mask_bT.shape[1] - 1)
@@ -234,12 +245,17 @@ class HiddenValue(AdvantageEstimator):
         if self.combine == "add":
             A = torch.nan_to_num(group_relative(rewards_N, G, self.scale), nan=0.0)[local, None] + self.omega * A
         A = A * ok_n[:, None]
-        self.metrics = {"V0_mean": float(V[:, 0].mean()), "abs_adv_mean": float((A.abs() * mask).sum() / mask.sum().clamp(min=1))}
-        # ssl-diag: the signed token-mean advantage (net push on the batch's own tokens) and the value and advantage at each
-        # row's last real token (the stop token of a finished response: A = r - V there)
+        self.metrics = {
+            "V0_mean": float(V[:, 0].mean()),
+            "abs_adv_mean": float((A.abs() * mask).sum() / mask.sum().clamp(min=1))
+        }
         n_real = mask.sum(1).long()
         last, keep = (n_real - 1).clamp(min=0), ok_n & (n_real > 0)
-        at_last = lambda X: float(X[torch.arange(len(X), device=X.device), last][keep].mean()) if keep.any() else float("nan")
+        at_last = lambda X: (
+            float(X[torch.arange(len(X), device=X.device), last][keep].mean())
+            if keep.any()
+            else float("nan")
+        )
         self.metrics.update(adv_mean=float((A * mask).sum() / mask.sum().clamp(min=1)), Vlast_mean=at_last(V),
                             adv_last_mean=at_last(A))
         if self.training:
@@ -247,21 +263,25 @@ class HiddenValue(AdvantageEstimator):
         return A
 
     def _update(self, h_nKD, ok_nK, y_n):
-        """Online fit; gradients are averaged over processes (every process keeps the same head)."""
+        """Fit sampled states to their try's reward and average gradients across processes."""
         if self.opt is None:
             return
         x, y = h_nKD[ok_nK], y_n[:, None].expand_as(ok_nK)[ok_nK]
-        self.head.eval()  # the trainer sets train mode on the whole estimator; a fixed projection keeps dropout off
+        self.head.eval()  # Keep dropout off in a fixed projection.
         (self.head.readout if self.train_mode == "readout" else self.head).train()
         for _ in range(self.steps):
             self.opt.zero_grad()
-            loss = F.binary_cross_entropy_with_logits(self.head(x), y) if len(x) else sum(p.sum() for p in self._params()) * 0
+            loss = (
+                F.binary_cross_entropy_with_logits(self.head(x), y)
+                if len(x)
+                else sum(p.sum() for p in self._params()) * 0
+            )
             loss.backward()
             all_reduce_mean_(self._params())
             self.opt.step()
         self.head.eval()
         n_fit = sum(p.numel() for p in self._params())
-        self.flops += (self.head.flops_per_item() + 4.0 * n_fit) * len(x) * self.steps  # fwd + bwd of the trained part
+        self.flops += (self.head.flops_per_item() + 4.0 * n_fit) * len(x) * self.steps
         self.metrics.update(fit_loss=float(loss.detach()), fit_params=n_fit)
 
     def extra_state(self):
@@ -280,7 +300,7 @@ class HiddenValue(AdvantageEstimator):
 
 
 def corr(x, y):
-    """Pearson correlation; NaN below 3 items or for a constant input."""
+    """Return the Pearson correlation, or NaN for fewer than three observations or a constant input."""
     if len(x) < 3 or x.std() == 0 or y.std() == 0:
         return float("nan")
     return float(torch.corrcoef(torch.stack([x.float(), y.float()]))[0, 1])
@@ -293,20 +313,25 @@ def all_reduce_sum_(*tensors):
 
 
 class HiddenKMeans(HiddenValue):
-    """The proposal's clustering estimator (ssl C3): V(s_t) = success rate of the k-means cluster of z = g(h(s_t)) in the
-    contrastive projection; the advantage is HiddenValue's (GAE over V). Online, after each batch, the cluster counts decay
-    by `decay` and add the batch's outcomes at K sampled states per row (weight 1/K each, so one rollout adds 1). At the
-    first batch the offline counts are rescaled to the steady-state total of the decay (batch rollouts / (1 - decay)):
-    the offline values start with the weight of one memory window. The projection and the centers stay fixed.
-    Metrics per batch: clusters_hit, eff_clusters (exp entropy of the batch's cluster weights), cal_err (weighted mean
-    |V_c - batch success rate of c|, before the update), value_drift (count-weighted mean |V_c - offline V_c|),
-    v_outcome_corr (row-mean V vs reward), v_outcome_corr_within (the same within prompt groups), adv_std."""
+    """Estimate value from decaying success counts at fixed cluster centers.
+    Split unit weight over each eligible try's sampled states.
+    Pool weights across processes. Scale the initial counts to the first nonempty batch weight divided by (1 - decay),
+    then decay and add counts.
+
+    eff_clusters is exp(-sum p log p), where p is each hit cluster's share of the batch weight. cal_err is the mean
+    absolute gap between the pre-update value and the batch success rate, weighted by that batch's cluster counts.
+    value_drift weights the absolute change from the initial cluster values by the updated counts. v_outcome_corr
+    correlates the try's mean token value with reward. Compute the local within-prompt correlation only when the
+    whole process slice aligns with group boundaries. Centre both values within groups that have every reward."""
 
     def __init__(self, init, decay=0.95, lam=1.0, combine="replace", omega=1.0, scale="group", tokens=64, seed=0):
-        super().__init__(init=init, train="none", lam=lam, combine=combine, omega=omega, scale=scale, tokens=tokens, seed=seed)
+        super().__init__(
+            init=init, train="none", lam=lam, combine=combine, omega=omega,
+            scale=scale, tokens=tokens, seed=seed
+        )
         self.decay = decay
         ro = self.head.readout
-        self.v0_C = ((ro.num + ro.prior) / (ro.den + 1)).clone()  # offline cluster values (a requeue rebuilds them from init)
+        self.v0_C = ((ro.num + ro.prior) / (ro.den + 1)).clone()  # Reference values for measuring drift.
 
     def forward(self, rewards_N, G, local, obs):
         A = super().forward(rewards_N, G, local, obs)
@@ -314,7 +339,7 @@ class HiddenKMeans(HiddenValue):
         ok = ~torch.isnan(r)
         V_row = (obs["V"] * mask).sum(1) / mask.sum(1).clamp(min=1)
         within = float("nan")
-        if local.start % G == 0 and len(r) % G == 0:  # whole groups on this process
+        if local.start % G == 0 and len(r) % G == 0:
             full = ok.view(-1, G).all(1)
             V_g, r_g = V_row.view(-1, G)[full], r.view(-1, G)[full]
             within = corr((V_g - V_g.mean(1, keepdim=True)).flatten(), (r_g - r_g.mean(1, keepdim=True)).flatten())
@@ -325,33 +350,53 @@ class HiddenKMeans(HiddenValue):
 
     @torch.no_grad()
     def _update(self, h_nKD, ok_nK, y_n):
-        ro = self.head.eval().readout  # the trainer sets train mode; the fixed projection keeps dropout off
+        ro = self.head.eval().readout  # Disable dropout so cluster assignments use a fixed projection.
         z = self.head.features(h_nKD[ok_nK])
-        w = ok_nK.sum(1, keepdim=True).clamp(min=1).float().reciprocal().expand_as(ok_nK)[ok_nK]
+        w = (
+            ok_nK.sum(1, keepdim=True)
+            .clamp(min=1).float().reciprocal()
+            .expand_as(ok_nK)[ok_nK]
+        )
         a, y = ro.assign(z), y_n[:, None].expand_as(ok_nK)[ok_nK]
-        d_num, d_den = torch.zeros_like(ro.num).index_add_(0, a, y * w), torch.zeros_like(ro.den).index_add_(0, a, w)
-        all_reduce_sum_(d_num, d_den)  # every process keeps the same counts
+        d_num, d_den = (
+            torch.zeros_like(ro.num).index_add_(0, a, y * w),
+            torch.zeros_like(ro.den).index_add_(0, a, w)
+        )
+        all_reduce_sum_(d_num, d_den)
+
         hit, V_C = d_den > 0, (ro.num + ro.prior) / (ro.den + 1)
-        cal_err = float((V_C - d_num / d_den.clamp(min=1e-12)).abs()[hit] @ d_den[hit] / d_den.sum()) if hit.any() else float("nan")
+        cal_err = (
+            float((V_C - d_num / d_den.clamp(min=1e-12)).abs()[hit] @ d_den[hit] / d_den.sum())
+            if hit.any()
+            else float("nan")
+        )
         share = d_den[hit] / d_den.sum()
+
         if not ro.rescaled and d_den.sum() > 0:
             k = d_den.sum() / (1 - self.decay) / ro.den.sum()
             ro.num.mul_(k), ro.den.mul_(k), ro.rescaled.fill_(True)
         ro.num.mul_(self.decay).add_(d_num), ro.den.mul_(self.decay).add_(d_den)
         self.flops += self.head.flops_per_item() * len(z)
+
         V_C = (ro.num + ro.prior) / (ro.den + 1)
         drift = float((V_C - self.v0_C.to(V_C.device)).abs() @ ro.den / ro.den.sum())
-        self.metrics.update(clusters_hit=int(hit.sum()), batch_rollouts=float(d_den.sum()), cal_err=cal_err, value_drift=drift,
-                            eff_clusters=float(torch.exp(-(share * share.log()).sum())) if hit.any() else float("nan"))
+        self.metrics.update(
+            clusters_hit=int(hit.sum()), batch_rollouts=float(d_den.sum()),
+            cal_err=cal_err, value_drift=drift,
+            eff_clusters=(
+                float(torch.exp(-(share * share.log()).sum()))
+                if hit.any()
+                else float("nan")
+            )
+        )
 
 
 class HiddenCluster(AdvantageEstimator):
-    """GiGPO-style step groups formed in the policy's hidden-state space (the state grouping of BiPACE; its action-
-    conditioned PACE baseline is not implemented). Steps start at t = 0 and after each token that contains a blank line
-    ("\\n\\n"); at most S evenly spaced step starts per row are kept, and each token belongs to the last kept start <= t.
-    Within each prompt group, step-start states with cosine similarity >= tau form a cluster (greedy leader clustering in
-    row-major order). Step advantage A_S = r - mean r over the cluster's members; it is 0 if all members come from one
-    trajectory. A_t = group-relative A (episode) + omega * A_S(step of t), as in GiGPO."""
+    """Add omega times the step advantage to each token's group-relative advantage. Cluster step starts within a prompt
+    using the first token and any token following a token that contains a blank line. Keep at most S starts spaced
+    across this list. Assign each token to its most recent retained start. A leader takes the remaining starts
+    whose cosine with it reaches tau, in try and token order. Each member step contributes its try's reward
+    to the cluster mean, so a try with several member steps contributes several times."""
 
     needs_states = True
 
@@ -380,15 +425,18 @@ class HiddenCluster(AdvantageEstimator):
             s = brk[i].nonzero()[:, 0]
             if len(s) == 0:
                 continue
-            s = s[torch.linspace(0, len(s) - 1, min(len(s), self.S), device=s.device).round().long().unique()]
+            s = s[
+                torch.linspace(0, len(s) - 1, min(len(s), self.S), device=s.device)
+                .round().long().unique()
+            ]
             start_bS[i, :len(s)], ok_bS[i, :len(s)] = s, True
             step_bT[i] = (torch.searchsorted(s, torch.arange(T, device=s.device), right=True) - 1).clamp(min=0)
         z = F.normalize(torch.gather(h_bTD, 1, start_bS[..., None].expand(-1, -1, h_bTD.shape[-1])).float(), dim=-1)
         return {"z": z.to(torch.bfloat16), "ok": ok_bS, "step": step_bT, "mask": mask_bT}
 
     def forward(self, rewards_N, G, local, obs):
-        z_NSD, ok_NS = self.gather(obs["z"]), self.gather(obs["ok"])  # step states of every process (groups can straddle)
-        ok_NS = ok_NS & ~torch.isnan(rewards_N)[:, None]  # an unscorable row joins no cluster (its reward is unknown)
+        z_NSD, ok_NS = self.gather(obs["z"]), self.gather(obs["ok"])  # A prompt group can span processes.
+        ok_NS = ok_NS & ~torch.isnan(rewards_N)[:, None]
         r_N = torch.nan_to_num(rewards_N, nan=0.0)
         A_S_NS = torch.zeros(ok_NS.shape, device=r_N.device)
         n_clusters, n_shared = 0, 0
@@ -405,8 +453,12 @@ class HiddenCluster(AdvantageEstimator):
 
 
 class StepCredit(AdvantageEstimator):
-    """Redistribute a try's GRPO coefficient. clip bounds the absolute, unscaled correction
-    before weight and reward scaling, by shrinking the entire row to preserve its zero sum."""
+    """Spread each value change evenly over its span, the tokens between scored positions.
+    For a span [b,e), each token receives q = (value[e] - value[b]) / (e - b). Other tokens start at q = 0.
+    On active tokens the correction is L * (q - mean_active(q)), where L counts all loss tokens in the try.
+    A window restricts active tokens to the specified width before the first box and requires a box.
+    Clip by shrinking all corrections in the try together, then multiply by weight / (group reward std + 1e-4).
+    A constant-reward group gets zero correction. Adding the correction preserves the try's mean advantage."""
     needs_rollouts = True
 
     def __init__(self, weight, window=None, clip=None):
@@ -441,6 +493,8 @@ class StepCredit(AdvantageEstimator):
 
 
 class ConservedStep(StepCredit):
+    """Estimate prefix values with a reader, a trained adapter and readout that forecast answer categories.
+    Compute credit from the change in value between adjacent scored positions on a fixed token grid."""
     def __init__(self, checkpoint, readout, weight, window=None, clip=None):
         super().__init__(weight, window, clip)
         self.checkpoint, self.readout = checkpoint, readout
@@ -487,7 +541,7 @@ class ConservedStep(StepCredit):
             errors.extend(differences)
             shards.extend(zip(identities[i:i + G], values))
 
-        kernels.verify(forward_only=True)  # the policy's own backward kernels are not the reader's
+        kernels.verify(forward_only=True)  # Only the reader's forward kernels run here.
         if shards and not any(tuner.cache for tuner in kernels._tuners()):
             raise RuntimeError("no pinned FLA kernel executed on this reader rank")
         if obs["smoke"]:
@@ -550,11 +604,8 @@ class ConservedStep(StepCredit):
 
 
 class SampledStep(StepCredit):
-    """Step credit from live continuation draws at stretch ends, in two halves of n / 2 draws.
-
-    Flat groups (all rewards equal) get zero credit under both rules. sample_flat_groups=False skips their credit
-    grid but retains the fixed-prefix diagnostic. The trainer supplies the policy engine and fixed update count.
-    """
+    """Estimate credit from two sets of continuations per prefix. Equal-reward groups get zero correction
+    but can still contribute to the fixed-prefix diagnostic."""
     samples_policy = True
 
     def __init__(self, rule, weight, n, grid, branch_seed, sample_flat_groups,
@@ -596,7 +647,9 @@ class SampledStep(StepCredit):
             self.diagnostic_updates is None or obs["step"] + 1 in self.diagnostic_updates)
         counts, self.flops = (0, 0, 0, 0, 0, 0, 0, 0.), 0.
         start = time.perf_counter()
-        positions, open_displays = credit_positions(obs, self.boundary_rule, self.grid, self.target, self.boundary_window)
+        positions, open_displays = credit_positions(
+            obs, self.boundary_rule, self.grid, self.target, self.boundary_window
+        )
         if self.weight:
             device = plain_n.device
             with torch.random.fork_rng(devices=[device] if device.type == "cuda" else []):
@@ -631,8 +684,15 @@ class SampledStep(StepCredit):
                  "branch_prefix_tokens", "branch_decode_seconds", "branch_seconds")
         for rank, row in enumerate(costs.tolist()):
             self.metrics.update({f"rank_{rank}/{name}": value for name, value in zip(names, row)})
-        totals = torch.cat((costs[:, :-2].sum(0), costs[:, -2:].amax(0))).tolist()
+
+        totals = torch.cat((
+            costs[:, :-2].sum(0),
+            costs[:, -2:].amax(0)
+        )).tolist()
         self.metrics.update(zip(names, totals))
         gpu_seconds = len(costs) * self.metrics["branch_decode_seconds"]
-        self.metrics["branch_tokens_per_gpu_second"] = self.metrics["branch_tokens"] / gpu_seconds if gpu_seconds else 0.
+        self.metrics["branch_tokens_per_gpu_second"] = (
+            self.metrics["branch_tokens"] / gpu_seconds
+            if gpu_seconds else 0.
+        )
         return adv_nT

@@ -1,8 +1,12 @@
-"""SLURM launcher, from the synced worktree on a login node:
-`uv run --env-file .env python cluster/launch.py train|eval|rollout|encode|ssl <hydra overrides> [--gpus N] [--rtx] [--time D-HH:MM:SS]
-[--queues partition:account[:gpu],...] [--shards N]`
-Queues: --queues, else $SHAPE_RL_QUEUES (same format, set in .env), else QUEUES x GPUS. Every job gets exp=<branch> and
-code=<code hash> (a requeued job keeps its experiment name and refuses changed code)."""
+"""Submit Slurm jobs to the configured queue with the earliest predicted start. Run from the synced worktree.
+Outside pilot mode, --queues overrides SHAPE_RL_QUEUES. With neither set, test the default partition/account pairs
+with each listed GPU type (at least 80 GB). --rtx adds the RTX partition to that default search.
+--gpus 0 requests a CPU-only job. --shards N submits N jobs with distinct shard indices and a common num_shards.
+Each submission carries the experiment name and source hash so a restart checks the same code.
+
+Usage: python cluster/launch.py train|eval|rollout|encode|ssl [Hydra overrides] [--gpus N] [--rtx]
+       [--time D-HH:MM:SS] [--queues partition:account[:gpu],...] [--shards N] [--sbatch FLAGS]"""
+
 import argparse
 import hashlib
 import json
@@ -19,8 +23,11 @@ from hydra import compose, initialize_config_dir
 from shape_rl import data, paths
 
 ROOT = Path(__file__).resolve().parents[1]
-GPUS = ["nvidia_h200", "nvidia_h100_80gb_hbm3", "nvidia_a100-sxm4-80gb", "nvidia_rtx_pro_6000_blackwell_server_edition"]  # >=80GB only
-QUEUES = [("kempner_requeue", "kempner_ydu_lab"), ("gpu_requeue", "ydu_lab")]  # gpu_requeue denies kempner_* accounts
+GPUS = [
+    "nvidia_h200", "nvidia_h100_80gb_hbm3", "nvidia_a100-sxm4-80gb",
+    "nvidia_rtx_pro_6000_blackwell_server_edition"
+]
+QUEUES = [("kempner_requeue", "kempner_ydu_lab"), ("gpu_requeue", "ydu_lab")]
 PILOT_QUEUE = ("kempner_h200", "kempner_krajan_lab", "nvidia_h200")
 
 
@@ -39,12 +46,13 @@ def check_frozen(required=False):
 
 
 def pilot_storage(cfg, sbatch=""):
-    """Validate before any directory creation; also used by the batch wrapper."""
+    """Return the output root after checking paths and submission options, before creating directories."""
     safe = r"--(?:wait|no-requeue|exclusive|cpus-per-gpu=\d+|mem-per-gpu=\d+[KMGTP]?|signal=[A-Za-z0-9:@]+)"
     if any(not re.fullmatch(safe, arg) for arg in shlex.split(sbatch)):
         raise ValueError("pilot --sbatch accepts only wait, no-requeue, exclusive, CPU, memory and signal options")
     if not cfg.ablation or cfg.ablation in (".", "..") or "/" in cfg.ablation or "%" in cfg.ablation:
         raise ValueError("pilot ablation must be a single directory name without Slurm substitutions")
+
     root = data.pilot_output_root(cfg)
     if not os.environ.get("HF_HOME"):
         raise ValueError("pilot requires HF_HOME outside home; no default home cache is allowed")
@@ -52,6 +60,7 @@ def pilot_storage(cfg, sbatch=""):
     for log in logs.glob(f"{cfg.ablation}-*.out"):
         if log.is_symlink():
             raise ValueError(f"pilot Slurm output is a symlink: {log}")
+
     locations = {"output_root": root}
     cache_names = (
         "HF_HOME", "HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE", "TRANSFORMERS_CACHE",
@@ -74,7 +83,8 @@ def queues(rtx):
 
 
 def parse_queues(spec):
-    """'kempner_requeue:kempner_krajan_lab:nvidia_h200,...' -> [(partition, account, gpu)]; no gpu = every type in GPUS."""
+    """Expand each comma-separated partition:account[:gpu] entry to triples. Omitted GPU types match all listed
+    types."""
     out = []
     for q in spec.split(","):
         p, a, *g = q.split(":")
@@ -83,17 +93,24 @@ def parse_queues(spec):
 
 
 def gres(gpu, gpus):
-    """GPU job: gres + 16 CPUs and 160G per GPU. --gpus 0 (CPU-only): 16 CPUs, 128G; run.sbatch sees SLURM_GPUS_ON_NODE unset."""
-    return [f"--gres=gpu:{gpu}:{gpus}", "--cpus-per-gpu=16", "--mem-per-gpu=160G"] if gpus else ["--cpus-per-task=16", "--mem=128G"]
+    return [
+        f"--gres=gpu:{gpu}:{gpus}", "--cpus-per-gpu=16", "--mem-per-gpu=160G"
+    ] if gpus else ["--cpus-per-task=16", "--mem=128G"]
 
 
 def best_queue(gpus, rtx, time="2-00:00:00", qs=None, extra=()):
-    """(partition, account, gpu type) with the earliest `sbatch --test-only` start (ISO timestamps sort as strings)."""
+    """Return the partition, account and GPU type with the earliest start predicted by Slurm."""
     def start(partition, account, gpu):
-        err = subprocess.run(["sbatch", "--test-only", f"--partition={partition}", f"--account={account}", *gres(gpu, gpus),
-                              f"--time={time}", *extra, str(ROOT / "cluster/run.sbatch")], cwd=ROOT, capture_output=True, text=True).stderr
+        err = subprocess.run(
+            [
+                "sbatch", "--test-only", f"--partition={partition}", f"--account={account}",
+                *gres(gpu, gpus), f"--time={time}", *extra, str(ROOT / "cluster/run.sbatch")
+            ],
+            cwd=ROOT, capture_output=True, text=True
+        ).stderr
         m = re.search(r"to start at (\S+)", err)
-        return m.group(1) if m else "9999"  # partition lacks this GPU type
+        return m.group(1) if m else "9999"  # Missing estimates sort after ISO timestamps.
+
     return min(qs or queues(rtx), key=lambda q: start(*q))
 
 
@@ -108,6 +125,7 @@ def main(argv):
     parser.add_argument("--shards", type=int, default=0, help="rollout/encode: submit N jobs with shard=i num_shards=N")
     parser.add_argument("--sbatch", default="", help="extra sbatch flags, e.g. '--cpus-per-gpu=8 --mem-per-gpu=64G'")
     args, overrides = parser.parse_known_args(argv)
+
     with initialize_config_dir(config_dir=str(ROOT / "configs"), version_base=None):
         cfg = compose(args.entry, overrides=overrides)
     pilot = data.is_pilot(cfg)
@@ -119,19 +137,30 @@ def main(argv):
         args.queues = ":".join(PILOT_QUEUE)
         overrides += [f"output_root={root}", "hydra.run.dir=${output_root}/${exp}/slurm",
                       "hydra/job_logging=disabled", "hydra.output_subdir=null"]
+
     paths.check_logged(cfg.log_path, cfg.exp, cfg.ablation)
-    overrides = [o for o in overrides if not o.startswith(("exp=", "code="))] + [f"exp={cfg.exp}", f"code={paths.code_hash()}"]
+    overrides = [o for o in overrides if not o.startswith(("exp=", "code="))] + [
+        f"exp={cfg.exp}", f"code={paths.code_hash()}"
+    ]
     logs = Path(cfg.output_root).expanduser().resolve() / cfg.exp / "slurm"
     logs.mkdir(parents=True, exist_ok=True)
     qs = parse_queues(args.queues) if args.queues else None
     exports = ["--export=ALL,SHAPE_RL_PILOT=1"] if pilot else []
     submit_options = shlex.split(args.sbatch)
     probe_options = [opt for opt in submit_options if opt != "--wait"]
+
     for extra in ([[f"shard={i}", f"num_shards={args.shards}"] for i in range(args.shards)] or [[]]):
         partition, account, gpu = best_queue(args.gpus, args.rtx, args.time, qs, probe_options)
-        subprocess.run(["sbatch", f"--job-name={cfg.exp}/{cfg.ablation}", f"--output={logs}/{cfg.ablation}-{args.entry}-%j.out",
-                        f"--partition={partition}", f"--account={account}", *gres(gpu, args.gpus), f"--time={args.time}", *submit_options,
-                        *exports, str(ROOT / "cluster/run.sbatch"), args.entry, *overrides, *extra], cwd=ROOT, check=True)
+        subprocess.run(
+            [
+                "sbatch", f"--job-name={cfg.exp}/{cfg.ablation}",
+                f"--output={logs}/{cfg.ablation}-{args.entry}-%j.out",
+                f"--partition={partition}", f"--account={account}", *gres(gpu, args.gpus),
+                f"--time={args.time}", *submit_options, *exports,
+                str(ROOT / "cluster/run.sbatch"), args.entry, *overrides, *extra
+            ],
+            cwd=ROOT, check=True
+        )
         time.sleep(1)
 
 

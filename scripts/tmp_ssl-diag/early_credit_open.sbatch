@@ -6,6 +6,11 @@
 #SBATCH --mem=80G
 #SBATCH --requeue
 #SBATCH --open-mode=append
+# Build continuation records for one shard. With --engine-smoke, check request counts in a fresh output directory.
+# Usage: sbatch scripts/tmp_ssl-diag/early_credit_open.sbatch --ids FILE --rollout DIR --output DIR [OPTIONS]
+# For an array, --shards is the total worker count and the array index selects the shard.
+# Smoke usage: sbatch scripts/tmp_ssl-diag/early_credit_open.sbatch --engine-smoke DIR --ids FILE --rollout DIR
+# This mode prices all requests, checks that sampling completes them, and writes the restart-check JSON beside DIR.
 set -euo pipefail
 cd "${SLURM_SUBMIT_DIR:?}"
 module load cuda/12.9.1-fasrc01 cudnn/9.10.2.21_cuda12-fasrc01 gcc/14.2.0-fasrc01

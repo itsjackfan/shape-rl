@@ -1,4 +1,6 @@
-"""Hand-built measurement contracts with a seeded fake continuation engine."""
+"""Test continuation sampling from prefixes, which are sampled responses cut at a token position.
+A fake engine supplies known endings and can interrupt a batch before all problems finish.
+"""
 import gzip
 import json
 import itertools
@@ -34,7 +36,7 @@ class FakeEngine:
         if self.finished == self.fail_after:
             raise RuntimeError("interrupted")
         self.finished += 1
-        key = self.pending.pop()  # Let newer, shorter problems finish first.
+        key = self.pending.pop()  # Completing requests in reverse order lets a later problem finish first.
         text, reason = self.outputs[key[2]] if self.outputs else (r"\boxed{2}", "stop")
         return [(key, list(map(ord, text)), reason)]
 
@@ -116,6 +118,7 @@ def test_rolling_pool_and_interruption_preserve_only_complete_problems(tmp_path,
 
     continued = FakeEngine()
     records = list(measure(sources, engine=continued, problems_in_flight=1, **args))
+
     admissions = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     for pid, expected in (("aa", [1, 2]), ("bb", [1]), ("cc", [1, 2])):
         assert [a["attempt"] for a in admissions if a["prompt_id"] == pid] == expected
@@ -148,6 +151,7 @@ def test_first_box_grade_and_cap_outcomes(tmp_path, config):
                                  (r"\boxed{3} \boxed{2}", "stop"),
                                  ("unfinished", "length"), ("no answer", "stop")])
     record = one(row(), root=tmp_path, engine=engine, config=config)
+
     draws = record["prefixes"][0]["draws"]
     assert [d["outcome"] for d in draws] == [1, 0, 0, 0]
     assert [d["first_box"] for d in draws] == ["2", "3", None, None]

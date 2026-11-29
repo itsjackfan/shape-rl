@@ -1,5 +1,6 @@
-# GiGPO / BiPACE-style baseline: episode advantage + step advantage within hidden-state clusters of step-start states
-# (BiPACE's state grouping; its action-conditioned baseline and GiGPO's exact-state hashing do not apply to single-turn text).
+# Add a step advantage to each response's group-relative advantage. Group similar step-start states within each prompt.
+# tau is the minimum cosine with a cluster's leader. Each step gets its try's reward minus the cluster mean
+# over member steps. A cluster needs two distinct tries to supply a nonzero correction. omega scales that correction.
 defaults: [_base, _self_]
 estimator:
   _target_: shape_rl.advantage.HiddenCluster

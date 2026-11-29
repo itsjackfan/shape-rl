@@ -1,15 +1,15 @@
-"""Model FLOPs of the training process (the compute-matching axis): generation, scoring forwards, training forward + backward
-and the advantage estimator. Dataset building (rollout.py, encode.py, ssl.py) is not counted.
+"""Estimate one decoder forward pass as 2 P L + 2 F A L (L + 1) operations for L real tokens.
+L includes the prompt and generated tokens, including tokens later masked out of the loss. P approximates the
+active weights per token. Routed experts contribute the fraction selected per token, shared experts count in full,
+and the output projection counts once even with tied embeddings. Embedding lookups and vision weights are excluded.
+F counts full-attention layers. A is the number of query heads times the width of one head.
+Each token attends to itself and all earlier tokens.
+The second term counts both query-key scores and weighted values over those causal pairs.
 
-Per sequence of L tokens (prompt + generated completion; padding not counted; a truncated completion masked out of the loss
-still counts, because its forward and backward passes still run), one forward pass costs
-  2 * P * L                     P = parameters in matmuls per token: decoder layers (routed experts scaled by top-k / E) and
-                                the LM head (counted once, also when tied); token embeddings (a lookup) and the vision tower
-                                are excluded;
-  + 2 * F * A * L * (L + 1)     F = full-attention layers, A = heads * head_dim: Q K^T and attention-weighted V, causal.
-Generation of a completion = one forward over prompt + completion (KV cache). Training = 3 forwards (forward + backward) per
-optimizer pass; the gradient-checkpointing recompute is not counted (model FLOPs, not hardware FLOPs). Not counted:
-linear-attention state updates (< 1 % for Qwen3.5-4B), norms, activations, softmax."""
+Cached generation costs one forward over the combined length. Each scoring pass adds one, and a training pass
+with backward costs three forward equivalents. The trainer adds the estimator's own operations separately.
+The budget excludes offline dataset construction, checkpoint recomputation, and separate costs for normalization,
+softmax, activations and linear-attention state updates."""
 from contextlib import contextmanager
 
 import torch
@@ -20,8 +20,7 @@ from transformers.integrations import deepspeed as hf_deepspeed
 
 @contextmanager
 def _no_zero3():
-    """Build the meta model without deepspeed.zero.Init: under ZeRO-3 (set by TrainingArguments) transformers would partition
-    every parameter, and numel() would count the partition stubs."""
+    """Disable parameter partitioning while measuring shapes so numel counts full weights."""
     ref = hf_deepspeed._hf_deepspeed_config_weak_ref
     hf_deepspeed._hf_deepspeed_config_weak_ref = None
     try:
@@ -42,13 +41,14 @@ class FlopModel:
             if "visual" in name or "embed_tokens" in name:
                 continue
             P += p.numel() * (frac if ".experts." in name and "shared" not in name else 1.0)
-        if not any(n.startswith("lm_head") for n, _ in model.named_parameters()):  # tied: the head matmul still runs
+        # Count the output projection even when its weights are tied to the embeddings.
+        if not any(n.startswith("lm_head") for n, _ in model.named_parameters()):
             P += tc.vocab_size * tc.hidden_size
         types = getattr(tc, "layer_types", None) or ["full_attention"] * tc.num_hidden_layers
         self.P, self.F = float(P), sum(t == "full_attention" for t in types)
         self.A = tc.num_attention_heads * (getattr(tc, "head_dim", None) or tc.hidden_size // tc.num_attention_heads)
 
     def forward(self, lengths: torch.Tensor) -> float:
-        """FLOPs of one forward pass over sequences with these real lengths."""
+        """Sum forward costs over unpadded lengths, including both prompt and completion tokens."""
         L = lengths.double()
         return float((2 * self.P * L + 2 * self.F * self.A * L * (L + 1)).sum())

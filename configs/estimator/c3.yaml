@@ -1,5 +1,5 @@
 defaults: [_head, _self_]
-# C3: k-means on z from the best contrastive loss (set loss: after C0-C2 val results), cluster-mean value as the estimator.
+# Cluster projected states and predict success from the nearest cluster's smoothed success rate.
 kind: kmeans
 loss: pairs
 delta: 0.25

@@ -2,8 +2,10 @@ defaults: [grpo, _self_]
 estimator:
   _target_: shape_rl.advantage.ConservedStep
   weight: ???
-  window: null
-  clip: null  # Absolute cap on |L_i (q_it - mean_i)| before weight and reward-std scaling.
+  window: null  # Use all loss tokens, or restrict the correction to this many tokens before the first box.
+  # Limit the peak absolute correction before applying weight or dividing by the group reward spread.
+  # Rescale all corrections in a try together to keep their sum zero.
+  clip: null
   checkpoint: /n/netscratch/kempner_krajan_lab/Lab/kzheng/shape-rl/outputs/ssl-diag/anscat/adapter/runs_iter/ext_spr_s1/update_1800.pt
   readout: /n/netscratch/kempner_krajan_lab/Lab/kzheng/shape-rl/outputs/ssl-diag/anscat/adapter/v2/readout0.pt
 rewards:

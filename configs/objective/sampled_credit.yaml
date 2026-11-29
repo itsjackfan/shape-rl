@@ -1,17 +1,20 @@
 defaults: [grpo, _self_]
 estimator:
   _target_: shape_rl.advantage.SampledStep
+  # td mixes the try advantage with each span's scaled value change. conserved adds a centered token correction.
   rule: ???
   weight: ???
-  n: ???
+  n: ???  # Even draw count per prefix. Each half separately estimates its chance of success.
   boundary_rule: fixed
-  grid: 512  # Fixed-rule spacing
-  target: 1024  # Minimum line or paragraph stretch width
-  window: 256  # Additional tokens to wait for a paragraph end before accepting a line end
+  grid: 512  # Spacing in tokens between fixed cuts.
+  target: 1024  # Minimum tokens before a text-aligned cut.
+  window: 256  # Extra tokens to wait for a paragraph break before accepting a line break.
   branch_seed: ???
   max_steps: ${oc.select:objective.trl.max_steps,${oc.select:train.max_steps,null}}
-  diagnostic_updates: null  # One-based optimizer updates. null runs every sampled update, [] disables.
-  sample_flat_groups: false  # Add flat groups to the credit grid. Eligible flat tries always draw the diagnostic at nonzero weight.
+  diagnostic_updates: null  # One-based updates. Use null for every sampled update or [] to disable.
+  # Include equal-reward groups in grid sampling when true. Their correction is zero either way.
+  # At nonzero weight, eligible tries in these groups still supply fixed-prefix draws on diagnostic updates.
+  sample_flat_groups: false
 rewards:
   correctness:
     _target_: shape_rl.rewards.FirstBoxCorrectness

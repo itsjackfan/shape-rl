@@ -1,7 +1,11 @@
-"""Rebuild a reader's training problems. Run as a CPU job with OUT_JSON CHECKPOINT_PT.
+"""Reconstruct training and validation IDs for a reader, which forecasts answer categories from an appended prompt.
+Write the IDs, near-duplicate groups and extra exclusions to JSON.
 
---extra-excluded is a JSON array of {prompt_id, reason, reader_prompt_id?}.
---like reuses a prior record only for the same run and identical selection settings.
+Usage: python scripts/tmp_ssl-diag/reader_training_list.py OUT_JSON CHECKPOINT_PT
+       [--extra-excluded JSON | --like RECORD [--like-sha256 DIGEST]]
+
+The extra-exclusion JSON lists prompt_id, reason and optional reader_prompt_id for each entry.
+The selection record for --like must come from the same checkpoint directory with matching selection arguments.
 """
 import argparse
 import hashlib

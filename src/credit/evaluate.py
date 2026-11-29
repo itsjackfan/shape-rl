@@ -1,7 +1,12 @@
-"""Saved-state evaluation and paired comparisons.
+"""Extract hidden states and score predicted changes in value, the chance a sampled response ends correctly.
+The old set contains development problems and comp contains held-out competition problems. A try is one sampled
+response. Its cue state is the hidden state after an answer prompt appended to its prefix. Its peers are other
+tries for the same problem. Span credit is the predicted value at the end of a span minus the value at its start.
 
-Dimensions: N points, S spans, P problems, R bootstrap resamples,
-A answered references, C candidate answers, D hidden features, Q coefficients.
+Usage: python -m credit.evaluate extract {old,comp} CHECKPOINT FOLDER [options]
+       python -m credit.evaluate score {old,comp} FOLDER READOUT0 CHECKPOINT OUT_JSON
+       python -m credit.evaluate pair A_VALUES_NPZ B_VALUES_NPZ OUT_JSON [KEY_A [KEY_B]]
+N points, S spans, P problems, R draws, A references, C categories or continuations, D features, Q coefficients.
 """
 import argparse
 from importlib.util import find_spec
@@ -38,7 +43,7 @@ def kind_of(ta_S, tb_S, first_S):
 
 
 def spans(pts, step=4):
-    """Return start and end rows of spans k -> k + step within each try."""
+    """Return endpoint row indices for spans separated by step scored positions in the same sampled response."""
     a_S, b_S = [], []
     for _, g in pts.groupby("trace_id", sort=False):
         order_N = g.sort_values("t").index.values
@@ -48,7 +53,12 @@ def spans(pts, step=4):
 
 
 def change_score(pred_N, y_N, prob_N, a_S, b_S):
-    """Return span-weighted rank, sign agreement, and per-problem (rank, spans)."""
+    """Compare end-minus-start changes in predictions and sampled correctness rates. Within each problem, rank
+    both sets of changes (ties get their average rank) and compute their Spearman correlation. A problem needs
+    at least three spans and variation in both sets of changes. Weight its correlation by its eligible span count.
+    Return zero for the mean rank correlation if no problem qualifies. Sign agreement uses all spans with nonzero
+    measured change. A zero predicted change earns half a hit. Return NaN if no sign can be scored. The third
+    result maps each problem with a defined correlation to (correlation, span count)."""
     dp_S, dy_S, prob_S = pred_N[b_S] - pred_N[a_S], y_N[b_S] - y_N[a_S], prob_N[a_S]
     per = {}
     for p in np.unique(prob_S):
@@ -57,7 +67,6 @@ def change_score(pred_N, y_N, prob_N, a_S, b_S):
             per[p] = (spearmanr(dp_S[mask_S], dy_S[mask_S])[0], int(mask_S.sum()))
     nonzero_S = dy_S != 0
     rho = sum(r * n for r, n in per.values()) / max(1, sum(n for _, n in per.values()))
-    # No predicted change earns half a hit.
     hits_S = np.where(
         dp_S[nonzero_S] == 0, 0.5,
         (np.sign(dp_S[nonzero_S]) == np.sign(dy_S[nonzero_S])).astype(float),
@@ -66,11 +75,8 @@ def change_score(pred_N, y_N, prob_N, a_S, b_S):
 
 
 def paired_shared(per_a, per_b, probs_P, draws_RP, shared=None):
-    """Return A minus B, its bootstrap draws, and the shared problem count.
-
-    Weight each problem by its spans. A problem scored by only one side counts
-    for neither. An explicit shared set overrides the intersection.
-    """
+    """Return the span-weighted rank difference A minus B, paired bootstrap differences and shared problem count.
+    Use problems with ranks for both methods unless the caller supplies a common subset."""
     sh = (set(per_a) & set(per_b)) if shared is None else shared
 
     def side(per):
@@ -87,14 +93,17 @@ def paired_shared(per_a, per_b, probs_P, draws_RP, shared=None):
 
 
 def score(which, folder, readout0, ck, out_json):
-    """Score saved extraction states; input folder and output path are independent."""
+    """Supply shards from one extraction checkpoint and score them with its matching readout. The loader checks
+    precision and kernel settings for consistency across shards. READOUT0 supplies training statistics, adapter-off
+    and comparator coefficients, and the unmatched grade. The checkpoint supplies the adapted readout. Write the span
+    summary to OUT_JSON and one value per method or NaN per (try ID, token position) to the sibling .values.npz."""
     readout = torch.load(readout0, weights_only=False)
     checkpoint = torch.load(ck, weights_only=False, map_location="cpu")
     shards = [np.load(path, allow_pickle=True) for _, path in _shards(folder, which)]
     computed_with = {str(z["kernels"]) if "kernels" in z.files else "unrecorded" for z in shards}
     if len(computed_with) > 1:
         raise ValueError(f"{folder}: shards computed with different kernels {sorted(computed_with)}")
-    # Before precision was recorded, extraction always used the bfloat16 reader.
+    # Assume bfloat16 when a shard has no recorded precision.
     precisions = {str(z["precision"]) if "precision" in z.files else "bfloat16" for z in shards}
     if len(precisions) > 1:
         raise ValueError(f"{folder}: shards computed with different precisions {sorted(precisions)}")
@@ -118,12 +127,15 @@ def score(which, folder, readout0, ck, out_json):
 
 
 def _shards(folder, which):
-    """(rank, path) of every shard named states_<set>_<rank>.npz, in path order; other files are ignored."""
     found = [(path.stem.rsplit("_", 1)[1], path) for path in sorted(Path(folder).glob(f"states_{which}_*.npz"))]
     return [(int(rank), path) for rank, path in found if rank.isdigit()]
 
 
 def _values(points, meta, states, readout, checkpoint, which):
+    """Each prefix needs two answered peer references and at least one answered peer prefix to centre its state.
+    On the old set use the nearest prefix per peer within 128 tokens. On comp require the same token position.
+    Cross A combines an adapted prefix with adapter-off references. Cross B reverses their roles. Both use the
+    adapted readout. The comparator uses its own coefficients on adapter-off states."""
     xmu_D, xsd_D, amu_D, asd_D = (
         np.asarray(readout[k], np.float32) for k in ("xmu", "xsd", "amu", "asd")
     )
@@ -170,7 +182,7 @@ def _values(points, meta, states, readout, checkpoint, which):
                 if rows_N[row] < 0:
                     continue
                 i = int(tries_N[row])
-                # Old-set peers can be within 128 tokens; competition peers must coincide.
+                # Development positions may differ across responses. Competition positions share a token grid.
                 peers = [
                     peer for peer in ix_N
                     if int(tries_N[peer]) != i
@@ -218,7 +230,7 @@ def _nearest(peers, tries_N, t_N, row):
 
 
 def _average(values, keys_N, t_N):
-    """Average each value with finite points in its try's preceding 768 tokens."""
+    """At each finite point t, average finite values in (t - 768, t] of its try. A missing point stays missing."""
     for k in ("on", "off"):
         averaged_N = np.full(len(t_N), np.nan)
         for _, ix_N in pd.Series(np.arange(len(t_N))).groupby(keys_N):
@@ -244,7 +256,7 @@ def _mismatch(point_D, refs_AD, categories_A, cands, handle):
 
 @torch.no_grad()
 def _peer_value(point_D, peers_ND, refs_AD, spreads, categories_A, grades_A, t, readout, unmatched):
-    """Read a frozen peer checkpoint with the training scores and logits."""
+    """Weight mean grades by forecast answer probabilities, using unmatched for the grade of an unrepresented answer."""
     membership_CA = np.unique(categories_A)[:, None] == categories_A
     point, peers, refs, xsd, asd = (torch.as_tensor(a, dtype=torch.float32)
                                     for a in (point_D, peers_ND, refs_AD, *spreads))
@@ -256,7 +268,7 @@ def _peer_value(point_D, peers_ND, refs_AD, spreads, categories_A, grades_A, t, 
 
 
 def _value(centered_AD, x_D, categories_A, grades_A, t, q_Q, unm, handle=None, absolute=None):
-    """Value of pre-centred inputs, also used by offline diagnostic scripts."""
+    """Return the expected grade from centred state similarities and the prior grade for an unmatched answer."""
     if len(q_Q) in (7, 8):
         cosine_A = peer_cosines(torch.as_tensor(x_D), torch.as_tensor(centered_AD)).numpy()
     else:
@@ -282,6 +294,13 @@ def _value(centered_AD, x_D, categories_A, grades_A, t, q_Q, unm, handle=None, a
 
 
 def _summary(points, values, which):
+    """Let d be the change in sampled correctness rate and p the predicted credit. 'true change variance' averages
+    the product of changes from the first four and remaining continuations. If the halves independently estimate the
+    same endpoint values without bias, this estimates mean squared true change, including any nonzero mean change.
+    'raw size gain' is mean(2*d*p - p²), the reduction in squared error over predicting zero.
+    'rescaled share' divides that gain by the estimated mean squared change after fitting a scale for p on the
+    other fold of problems. The size ratio is sqrt(mean(p²) / estimated mean squared change). Both ratios need
+    a positive denominator. ci95 gives the 2.5th and 97.5th percentiles of 1,000 whole-problem bootstrap draws."""
     prob_N = points.prompt_id.values
     y_N = points.v.values
     grades_NC = np.stack(points.v_out.values) == 1
@@ -347,7 +366,9 @@ def _summary(points, values, which):
 
 
 def pair(a_values_npz, b_values_npz, out_json, key_a="on", key_b=None):
-    """Compare competition-set values using shared eligible problems."""
+    """Compare two value columns on comp. Both files must match its (try ID, token position) rows in order.
+    Use finite endpoints from both columns and resample whole problems together for the rank difference.
+    By default both columns are 'on'. A single key selects the same column from both files."""
     fa, fb, out_json = Path(a_values_npz), Path(b_values_npz), Path(out_json)
     key = key_a
     key_b = key if key_b is None else key_b
@@ -400,6 +421,10 @@ def pair(a_values_npz, b_values_npz, out_json, key_a="on", key_b=None):
 
 
 def _span_groups(points, finite_N, which):
+    """On comp, pair sorted rows one or four scored positions apart within a try. These span 256 or 1,024 tokens
+    on a complete grid. Missing grid points can make them longer. Require finite values from every compared method
+    at both endpoints. Old-set endpoints are four positions apart and must fall at or before T1. Bin by distance to the
+    first answer at the span's end, or by whether the span crosses or follows it. Keep bins with at least ten spans."""
     t_N = points.t.values.astype(int)
     span_sets = (
         [(4, "1,024-token spans"), (1, "256-token spans")]
@@ -481,7 +506,8 @@ def _extract_tasks(which, problems, limit):
 
 
 def _state_pairs(encoder, prompt, response, positions, stream, stream_prompt, cue_mode):
-    """Point requests advance between positions. A reference reads its prefix in one call."""
+    """Yield (adapted, adapter off) cue states in position order. Both reads advance through identical token
+    slices. A request for only the final reference reads the response up to that position in one slice."""
     off = encoder.extend(prompt, None)
     on = encoder.extend(prompt, None, stream=stream_prompt) if stream else off
     previous = 0
@@ -510,9 +536,12 @@ def _extract_rows(encoder, requests, placements, references):
 
 @torch.no_grad()
 def extract(which, checkpoint, folder, problems=None, limit=None, precision="bfloat16"):
-    """Write one shard per rank with forward precision and kernel fingerprint. Both reads use the same token
-    boundaries. Each rank overwrites its own shard, so a requeued job reruns cleanly; shards of a run with more ranks
-    would survive and score would read them with this run's, so their presence stops the run before any rank writes."""
+    """Return the path of this rank's states_<set>_<rank>.npz. keys and ts identify each prefix by try and token
+    count. on and off hold its float32 cue states with the adapter on and off. akeys_p and akeys_g identify each
+    reference by problem and try index. aon and aoff hold its end states. precision names the forward arithmetic.
+    kernels identifies its settings. Each rank overwrites its own shard. Reject extra ranks before any write
+    because scoring reads every numbered shard. --limit caps prefix tries before --problems selects problems.
+    Keep all reference requests for the selected problems."""
     if precision not in ("bfloat16", "float32"):
         raise ValueError(f"unknown extraction precision {precision!r}")
     if precision == "float32" and kernels.FAST:
@@ -528,10 +557,10 @@ def extract(which, checkpoint, folder, problems=None, limit=None, precision="bfl
     stale = [path for rank, path in _shards(folder, which) if rank >= count]
     if stale:
         raise FileExistsError(f"{folder} holds {len(stale)} {which} shards of a run with more than {count} ranks")
-    local = int(os.environ.get("LOCAL_RANK", "0")) % torch.cuda.device_count()  # several ranks may share a GPU
+    local = int(os.environ.get("LOCAL_RANK", "0")) % torch.cuda.device_count()
     torch.cuda.set_device(local)
     distributed = count > 1
-    if distributed:  # NCCL refuses two ranks on one GPU; gloo carries the barrier when ranks share GPUs
+    if distributed:  # NCCL requires a separate GPU for each local rank.
         dist.init_process_group("gloo" if count > torch.cuda.device_count() else "nccl")
     rank, world = (dist.get_rank(), dist.get_world_size()) if distributed else (0, 1)
     start = time.monotonic()
@@ -545,7 +574,7 @@ def extract(which, checkpoint, folder, problems=None, limit=None, precision="bfl
     encoder.load_state_dict(saved)
     del saved
     if precision == "float32":
-        # Widen the deployed weights and buffers so only the forward arithmetic changes.
+        # Casting after loading preserves the stored weight values for the precision comparison.
         encoder.model.float()
     placements = (stream, stream and bool(recipe.get("stream_prompt", 1)),
                   "both" if stream and recipe.get("stream_cue", 0) else "cue")

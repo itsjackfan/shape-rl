@@ -1,4 +1,21 @@
-"""Build Task 2 on an explicit, ordered list of open problem IDs. One GPU per shard."""
+"""Build continuation measurements from one try (a sampled response) per problem. --ids gives one unique 16-digit
+lowercase hexadecimal prompt ID per line. Each must have eight saved tries in --rollout. --limit takes the first N
+IDs. Shard i owns selected positions i, i + shards, ... in that order. --try-seed selects a try independently per
+problem. --try-index fixes the same index for every problem.
+
+--plan-only counts eligible spans over all selected IDs and prices this shard's distinct prefixes without sampling.
+Expected tokens use the mean continuation length in the saved suffix-length bin, capped by the remaining allowance.
+cap_tokens assumes every draw uses its full allowance. GPU hours divide expected tokens by the supplied tokens per
+second and by 3,600. The sibling file ending in -plan-coverage.json gives coverage and request counts by problem.
+
+Sampling binds the ordered IDs, source, configuration and role assignment in manifest.json. Workers must agree on
+that manifest to share OUTPUT. Each completed problem gets one compressed record under records/<first two ID digits>/.
+--problems-in-flight changes batching while preserving draw identities. --verify-smoke-plan checks completed draws
+per problem and both engine request totals against the saved counts. Smoke records support restart checks only.
+
+Usage: python scripts/tmp_ssl-diag/early_credit_build.py --ids ID_FILE --rollout SOURCE_DIR --output DATASET_DIR
+       [--plan-only]
+"""
 import argparse
 import hashlib
 import json
@@ -91,7 +108,7 @@ def bind_manifest(directory, manifest):
 
 
 def price(record, bins, rate):
-    """Sum the historical suffix-length proxy and the hard remaining allowance at unique prefixes."""
+    """Estimate generated tokens from saved suffix lengths and sum token limits over distinct prefixes."""
     config = record["config"]
     ends = [p["t"] for p in record["prefixes"]]
     remaining = [config["cap"] - end for end in ends]
@@ -168,7 +185,6 @@ def dataset_manifest(args, ids, generation):
               HERE / "early_credit_open.sbatch", HERE / "corpus_split.py", HERE / "stretch_boundaries_report.py",
               HERE / "stretch_boundaries.py", Path(data.__file__), Path(paths.__file__),
               Path(rewards.__file__), Path(rollout.__file__), Path(stretch_boundaries.__file__)]
-    # These scripts and shared modules can be uncommitted. Retain their actual source.
     return dict(schema_version=1, selected_ids=ids, config=config, shards=args.shards, max_bytes=args.max_bytes,
                 engine_smoke=engine_smoke, role_file_used=role_hash is not None,
                 permitted_scoring="restart_checks_only" if engine_smoke or role_hash is None else "evaluation",
@@ -183,7 +199,7 @@ def dataset_manifest(args, ids, generation):
 
 
 def _planned_records(args, manifest, rows, tokenizer, stops, owned, path):
-    """Price the worker slice while counting coverage for the full selected list."""
+    """Yield this shard’s records and write coverage for the entire selection when iteration completes."""
     if not 0 < args.early_fraction <= 1 or args.coverage_written_min_chars < 0:
         raise ValueError("invalid fraction or short-answer threshold for coverage")
     coverage = EarlyCoverage(COVERAGE_DEFAULTS | dict(

@@ -1,4 +1,11 @@
-"""Task 2. Size early credit on finished shards. Print one JSON report to stdout."""
+"""Compare paragraph, line and fixed-token boundaries for early spans in sampled responses.
+Select one try (a sampled response) per problem. Print JSON with span widths, early coverage and token budgets.
+--open-ids lists one prompt ID per line and includes matched spans in the report. --continuations scores the
+1,024-token paragraph target with a 256-token window against the line and fixed rules on these same tries.
+
+Usage: python scripts/tmp_ssl-diag/stretch_boundaries_report.py [--rollout DIR] [--model DIR]
+       [--open-ids FILE [--continuations JSONL]]
+"""
 import argparse
 import json
 import random
@@ -37,14 +44,12 @@ class AnswerLimits(NamedTuple):
 
 
 def answer_limits(tok, ids):
-    """Inclusive last allowed endpoint for each definition, or None for no box."""
+    """Return inclusive half-distance and fixed-distance token cutoffs, or None if the response has no box."""
     box_token, _, answer = first_answer(tok, ids, set())
     if answer is None:
         return None
     _, text, box = _first_box(tok, ids, set())
-    # cat_written.py is a top-level job. Apply its standalone pattern to the
-    # decoded pre-box prefix once. A temporary match at the end of a partial
-    # prefix (e.g. "2" in "24") is not a standalone occurrence.
+    # Search the complete pre-box text so a partial number such as 2 in 24 cannot match the answer.
     pattern = r"(?<![0-9A-Za-z.])" + re.escape(answer) + r"(?![0-9A-Za-z])"
     written = re.compile(pattern).search(text, 0, box[0])
     onset = written.start() if written else box[0]
@@ -71,8 +76,7 @@ def answer_limits(tok, ids):
 
     @cache
     def intervening(end):
-        # Full paragraphs starting at or after the cut, excluding the answer's
-        # own paragraph. Each uninterrupted run of blank lines is one separator.
+        # Count complete paragraphs between the token boundary and the paragraph containing the answer.
         char = len(tok.decode(ids[:end], clean_up_tokenization_spaces=False))
         return max(0, len(breaks) - 1 - bisect_left(breaks, char))
 
@@ -91,7 +95,7 @@ def sampled_tries(shards, seed, open_ids):
                 if pid in seen:
                     raise ValueError(f"duplicate problem {pid} in {shard}")
                 seen.add(pid)
-                # A private stream per ID makes the result invariant to shard order/completion.
+                # Seeding by problem ID makes selection independent of shard order.
                 index = random.Random(f"{seed}/{pid}").randrange(len(samples.values))
                 yield pid, index, samples.values[index].as_py()
 
@@ -105,7 +109,9 @@ def distribution(values):
 
 
 def price(rows):
-    """Rows contain distinct prefixes and the sum of their remaining allowances per problem."""
+    """Upper-bound generated suffix tokens. Each problem supplies (number of distinct prefixes, sum of cap - t).
+    Shared endpoints cost once per draw. Multiply the summed remaining allowances by each draw count separately.
+    """
     points = sum(p for p, _ in rows)
     tokens = sum(t for _, t in rows)
     return dict(problems=len(rows), distinct_endpoints_total=points,
@@ -121,14 +127,15 @@ def prefix_cost(spans):
 
 
 def matched(arms, target):
-    """Match actual complete, early intervals in the same try, in fixed-grid order."""
+    """Return every (paragraph, line, fixed) span triple in fixed-grid order for one try.
+    The ranges of starts, ends and widths must each be at most target/4 tokens across the three spans.
+    """
     caliper = target // 4
     result = []
     for a, b in arms["fixed"]:
         candidates = []
         for arm in ("paragraph", "line"):
-            # The endpoint caliper is < half the minimum spacing. At most one
-            # candidate per arm, and no candidate can belong to two fixed cuts.
+            # The tolerance is less than half the grid spacing, so a candidate can match only one fixed endpoint.
             candidates.append([(u, v) for u, v in arms[arm] if abs(v - b) <= caliper])
         for p, l in product(*candidates):
             triple = (p, l, (a, b))
@@ -257,7 +264,7 @@ def match_report(rows, problems, record):
 
 
 def read_draws(path):
-    """JSONL: prompt_id, try_index, end, and binary outcomes in independent draw order."""
+    """Map each (prompt_id, try_index, end) in the JSONL input to binary outcomes in draw order."""
     draws = {}
     with path.open() as source:
         for line in source:
@@ -271,7 +278,11 @@ def read_draws(path):
 
 
 def paired_agreement(plan, draws, seed):
-    """Score the same independent split at every reuse of an exact prefix."""
+    """Split draw indices into two equal halves at each prefix, reusing both halves at shared endpoints.
+    Rank each half's end-minus-start success rates within a try. Constant changes in either half give no rank.
+    Average paired rank differences over problems with ranks for all three rules. With two or more such problems,
+    report the 2.5th and 97.5th percentiles from 2,000 whole-problem resamples.
+    """
     from scipy.stats import spearmanr
 
     arms = ("paragraph", "line", "fixed")

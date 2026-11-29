@@ -1,15 +1,14 @@
-"""Enforce one compressed dataset budget across independent sampling shards."""
+"""Limit the combined size of published compressed records across concurrent sampling shards."""
 import fcntl
 import os
 import struct
 
 
 class DatasetBudget:
-    """Each selected problem owns one size entry. A reservation precedes atomic publication.
-
-    A killed writer can leave a conservative reservation. The next publication
-    of that problem reconciles it with the replacement. Temporary files used
-    for atomic writes can occupy additional space while a write is in flight.
+    """Each problem owns one little-endian unsigned 8-byte size in .record-sizes, in manifest ID order.
+    The budget includes the manifest, the size table and compressed records. Reserve growth under the shared lock
+    before replacing a record, then release any excess. A retry for the same problem can reconcile a reservation
+    left by an interrupted writer. Temporary copies can occupy additional space during publication.
     """
 
     def __init__(self, root, ids, max_bytes):

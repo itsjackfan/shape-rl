@@ -1,4 +1,5 @@
-"""Forward-only stretch ends on exclusive completion-token offsets."""
+"""Scan a sampled response from left to right and mark exclusive token offsets. Each pair of consecutive offsets
+delimits a span that can be scored without reading later tokens."""
 import re
 from functools import lru_cache
 from typing import NamedTuple
@@ -6,12 +7,12 @@ from typing import NamedTuple
 
 class Boundary(NamedTuple):
     end: int
-    kind: str  # paragraph, line, fixed, or fragment
+    kind: str
     paragraph_end: bool
     in_display: bool
 
 
-# Explicit display syntax in model prose. Escaped dollars/backslashes are literals.
+# Escaped dollars and backslashes are literal text inside the delimiter scan.
 _ENV = r"(?:equation|align|alignat|flalign|gather|multline|displaymath|eqnarray)\*?"
 _DELIMITER = re.compile(r"\\\\|\\\$|\$\$|\\\[|\\\]|\\(?:begin|end)\{" + _ENV + r"\}")
 _BLANK = re.compile(r"\n[ \t]*\r?\n\Z")
@@ -32,18 +33,17 @@ def _display(text, closing):
 
 @lru_cache(maxsize=131072)
 def _piece(tokenizer, token):
-    # ByteLevel is byte-concatenative. UTF-8 replacement can affect non-ASCII
-    # characters across tokens, but none of the syntax above uses those bytes.
+    # Decoding one token can split a UTF-8 character. The delimiter scan uses only ASCII punctuation.
     return tokenizer.decode([token], clean_up_tokenization_spaces=False)
 
 
 def fixed_ends(before, spacing):
-    """Positive fixed-grid prefix lengths strictly below the exclusive limit."""
+    """Return positive multiples of spacing strictly below the cut position."""
     return range(spacing, before, spacing)
 
 
 def _marks(ids, tokenizer, grid):
-    """Inspect line ends, grid positions and EOF. Never read beyond the yielded end."""
+    """Yield token offsets and line, paragraph and math-display flags using only tokens through each offset."""
     pending, closing, previous_break = [], "", ""
     grid_ends = fixed_ends(len(ids) + 1, grid) if grid else ()
     for end, token in enumerate(ids, 1):
@@ -85,14 +85,11 @@ def validate_rule(rule, target, window):
 
 
 def stretch_boundaries(ids, tokenizer, rule="paragraph", target=1024, window=256):
-    """Yield exclusive ends. Use ids[:end] for a read and consecutive ends for credit.
-
-    Supply a ByteLevel tokenizer and completion content (strip a terminal stop ID). Only LF and CRLF
-    terminate lines. A blank line may contain spaces/tabs. The paragraph
-    window includes both limits. The last nonempty remainder is a fragment.
-    Text-aligned cuts skip recognized open displays. Fixed cuts preserve the
-    exact grid and flag open displays. This is a delimiter scan, not a TeX
-    interpreter: custom macros, Markdown code and malformed markup can differ.
-    """
+    """Pass content tokens with the terminal stop removed and a ByteLevel tokenizer. Use ids[:end] for a prefix.
+    Width counts tokens since the previous cut. Line mode takes the first line end at width >= target.
+    Paragraph mode takes a blank line at width >= target or any line end at width >= target + window.
+    A line ends in LF or CRLF at a token boundary. Spaces and tabs may separate the two breaks of a blank line.
+    Both text rules skip open recognized math displays. Fixed cuts retain their grid and flag open displays.
+    The scan recognizes literal delimiters without expanding TeX macros. Leftover tokens form a final fragment."""
     validate_rule(rule, target, window)
     return _select(_marks(ids, tokenizer, target if rule == "fixed" else 0), rule, target, window)

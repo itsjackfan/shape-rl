@@ -1,4 +1,13 @@
-"""Training and evaluation inputs. N: state rows, J: tries, L: layers, D: hidden width."""
+"""Group saved hidden states by try (one sampled response to a problem) and token position for training and scoring.
+An ordinary state comes from the prompt and response prefix. A cue state also includes an appended answer prompt.
+Each completed shard has a done marker, a meta row per try and an index row per (try, t). Within a shard, index.try
+is the zero-based row number in meta. Row i of states belongs to row i of index. The other state axes are layer slot
+and feature. g is the try number within its problem. t counts response tokens.
+T1 gives the reference position at the end of the retained prefix. cat is the answer category (-1 for no answer),
+and y1 is the try's grade.
+
+N state rows, J tries, L layers, D hidden width.
+"""
 from dataclasses import dataclass
 import glob
 from pathlib import Path
@@ -28,7 +37,7 @@ class FutureStates(NamedTuple):
     states_ND: np.ndarray
 
     def bank(self, loss_rows):
-        """Indices in the loss rows and their ordinary states, in the same try order."""
+        """Return indices into loss_rows and aligned future ordinary states when at least three rows qualify."""
         selected = np.flatnonzero(self.valid_N[loss_rows])
         if len(selected) >= 3:
             states_ND = self.states_ND[loss_rows[selected]]
@@ -43,8 +52,8 @@ class Problem:
     groups: dict[int, PositionGroup]
     reference_rows_J: np.ndarray
     first_J: np.ndarray
-    split: str  # of its first kept try
-    tokens: int  # response tokens of its kept tries
+    split: str  # Split of the first retained try.
+    tokens: int  # Sum of retained prefix lengths T1 across kept tries.
     loss_points: int
 
 
@@ -82,7 +91,9 @@ class ReferenceTask(NamedTuple):
 
 
 def _future_shard(plain, shard, meta, index, horizon, label):
-    """Join this shard's cue prefixes to ordinary states by try identity and future position."""
+    """Match (prompt_id, g, t + horizon) in the ordinary cache. single reads that row's layer-32 state.
+    mean512 reads the separately cached window mean for that row. Use only rows marked valid in the returned mask.
+    """
     if not (plain / f'done_{shard}').is_file():
         raise FileNotFoundError(f'incomplete ordinary cache shard {plain}/{shard}')
     keys = ['prompt_id', 'g']
@@ -114,7 +125,7 @@ def _training_rows(cache: Path, horizon, label):
         meta = pd.read_parquet(file)
         index = pd.read_parquet(cache / f'index_{shard}.parquet')
         saved_NLD = np.load(cache / f'states_{shard}.npy', mmap_mode='r')
-        # Preserve the advanced indexing and layer-32 selection of cat_train.load.
+        # Cache slot 3 holds layer 32.
         states.append(np.asarray(saved_NLD[np.arange(len(index)), 3]))
         if horizon:
             futures.append(_future_shard(cache.with_name('cache_plain'), shard, meta, index, horizon, label))
@@ -166,7 +177,15 @@ def _problems(cen_N, tri_N, tt_N, pcode_J, kept_J, first_J, t1_row_J, split_J, e
 
 
 def pool(cache: Path, future_horizon=0, future_label='single') -> TrainingData:
-    """Load saved layer-32 states with the original training order and statistics."""
+    """Keep answered tries with a state at T1. A positive, nonfinal position needs two kept tries at that position.
+    All such peers can centre a prefix. Only rows before the first written answer contribute a loss (T1 if unknown).
+    Future labels also require a matching ordinary row strictly before both the first answer and T1 at t + horizon.
+
+    Compute xmu and xsd on all training rows eligible to centre a prefix, before applying the first-written-answer
+    loss mask. amu and asd describe all kept training reference states.
+    Each scale is the feature's population standard deviation plus 0.001. unm_grade averages training grades for
+    answers that occur only once among the problem's tries in meta.
+    """
     meta, index, states_ND, future = _training_rows(Path(cache), future_horizon, future_label)
     meta, unmatched = _targets(meta)
     tri_N, tt_N = index['try'].values, index.t.values
@@ -204,7 +223,8 @@ def pool(cache: Path, future_horizon=0, future_label='single') -> TrainingData:
 
 
 def plant_marks(data: TrainingData, frac: float, acc: float, seed: int = 777) -> dict[int, int]:
-    """Map marked try rows to A=1 or B=0; A means another kept try has the same answer."""
+    """Use 1 for an answer shared by another kept try and 0 for a unique answer.
+    Flip each sampled mark with probability 1 - acc."""
     rng = np.random.default_rng(seed)
     pick_J = rng.random(len(data.meta)) < frac
     flip_J = rng.random(len(data.meta)) >= acc
@@ -219,7 +239,7 @@ def plant_marks(data: TrainingData, frac: float, acc: float, seed: int = 777) ->
 
 
 def load_tries(prompt_ids, sources):
-    """Map prompt to (answer, prompt ids, eight CAP-truncated response arrays, full lengths)."""
+    """Map each prompt ID to its answer, prompt tokens, eight responses capped at CAP tokens, and their full lengths."""
     want, out, files = set(prompt_ids), {}, []
     if {'math', 'gsm8k'} & set(sources):
         files += sorted(glob.glob(f'{CF}/rollout/s*.prompts.parquet'))
@@ -260,7 +280,7 @@ def _bench_flags():
 
 
 def _old_ends(prompt_ids, gs, ends):
-    """Ends of old-set tries after the bench-flag corrections."""
+    """Use the flagged end position for a development try when available, otherwise keep its supplied end."""
     corrections = _bench_flags().set_index(["prompt_id", "g"]).T1_new
     return [int(corrections.get((p, int(g)), t)) for p, g, t in zip(prompt_ids, gs, ends)]
 
@@ -303,7 +323,7 @@ def _old_tasks():
 
 
 def tasks(which: str) -> tuple[list[PointTask], list[ReferenceTask]]:
-    """Ordered extraction requests; reference positions include the old-set corrections."""
+    """Return prefix and final-state requests for development problems (old) or held-out competition problems (comp)."""
     points, anchors, sources = _competition_tasks() if which == "comp" else _old_tasks()
     tries = load_tries(list(anchors.prompt_id.unique()), sources)
     references = []
@@ -332,7 +352,8 @@ def _old_score_points():
 
 
 def score_points(which: str) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Return ordered scoring points and answer metadata for a saved test set."""
+    """Return the points and try metadata. At each (trace_id, t), v is the fraction of continuation outcomes
+    in v_out equal to 1. first locates the first answer. Join (prompt_id, g) to meta for the try's cat and y1."""
     if which != "comp":
         return _old_score_points()
     points = comp_points()

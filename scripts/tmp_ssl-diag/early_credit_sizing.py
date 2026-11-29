@@ -1,5 +1,15 @@
-"""Size a development study of early within-try rank. N points, S stretches, J tries,
-P problems, M readers, D continuation splits, R problem-bootstrap samples.
+"""Use development responses to estimate precision and token cost for ranking changes in answer correctness probability.
+For --design P J S N, draw J eligible tries per problem from P problems. Sample S consecutive spans per selected try
+and N continuations at each of its S+1 distinct prefixes. Repeat the flag to compare designs. The old set (development
+problems) supplies eight measured outcomes per point. Larger draw counts are projections.
+
+The JSON cells report split-half rank agreement and interval widths. availability counts eligible spans on a grid
+starting at token 256. distance_cost_bins gives generated tokens per continuation by remaining response length.
+designs projects token cost, interval half-width and the effect detectable with 80% power for each comparison.
+
+N points in arrays, S spans, J responses, P problems, M predictors, D continuation splits, R bootstrap samples.
+
+Usage: python scripts/tmp_ssl-diag/early_credit_sizing.py OUTPUT [--design P J S N]
 """
 import argparse
 import json
@@ -15,7 +25,7 @@ from scipy.stats import rankdata
 from credit.data import A_ROOT, CAP, CF, load_tries, score_points
 from credit.evaluate import BINS, kind_of
 from old_set_duplicates import reader_ids
-from yardstick import saved_values
+from credit_studies.yardstick import saved_values
 
 TAGS = ("ext_spr_s1", "data_half_s1_u900_pinned", "peer_banks_half_s1_u1000", "rate_control_s1")
 NAMES = (*TAGS, "ext_spr_s1:off")
@@ -69,7 +79,7 @@ def geometry(points, finite, width, tolerance, cell):
 
 
 def sample_groups(groups, quota, rng):
-    """Uniform eligible tries per problem and one uniform consecutive block per try."""
+    """With a quota, sample responses uniformly per problem and one consecutive block uniformly per response."""
     result = []
     for problem, tries in enumerate(groups):
         if quota:
@@ -94,7 +104,7 @@ def unit_ranks(changes):
 
 
 def rank_terms(groups, readers_MN, target_N, problems, common_N=None):
-    """Yardstick weights: average eligible tries equally inside each problem, then weight by stretches."""
+    """Average rank correlations across eligible responses per problem, then weight problems by span count."""
     sums_PM = np.zeros((problems, len(readers_MN)))
     tries_P = np.zeros(problems)
     spans_P = np.zeros(problems)
@@ -295,7 +305,7 @@ def training_tries():
 
 
 def capacities(tries, width):
-    """The first sampled prefix has 256 tokens. A box-relative target requires an answered try."""
+    """Count whole spans from the first sampled position. Box-relative cutoffs require an answered response."""
     first = tries.t_written.where(tries.t_written >= 0, tries.T1)
     end = np.minimum(tries.length, CAP)
     def blocks(limit):
@@ -352,7 +362,10 @@ def design_cost(tries, counts, curve, p, j, s, n, width):
 
 
 def project(candidates, p, n, metric):
-    """Use the most directly matched estimable surface, independent of its estimated width."""
+    """Choose the first identifiable width fit in order of geometric match, regardless of estimated precision.
+    For half-width h, the detectable effect is h * (1 + z(.8)/z(.975)), where z is the standard normal quantile.
+    The latent-scale estimates divide both quantities by the square root of projected rank reliability.
+    """
     for source, entry in candidates:
         fit = entry["precision"]["fits"].get(metric)
         if not fit:
@@ -382,7 +395,7 @@ def measure(points, readers, args):
     output = {}
     for name, w, tol in cases:
         for cell in (ALL, *BINS[:3]):
-            # The development yardstick retains answerless tries. The proposed far design needs an answer.
+            # Include responses without a boxed answer when estimating agreement across continuation splits.
             groups, lengths = geometry(points, np.ones(len(points), bool), w, tol, cell)
             result = dict(problems=len(groups), tries=sum(map(len, groups.values())),
                           width_min_median_max=np.quantile(lengths, [0, .5, 1]) if lengths else [],
@@ -417,12 +430,13 @@ ASSUMPTIONS = {
     "rank": "Spearman correlation of endpoint value changes inside a try, with average ranks for ties. "
             "Use three or more stretches with nonconstant measured change. A constant reader scores zero. "
             "Average eligible tries equally in each problem, then weight problems by eligible stretches.",
-    "geometry": "Use one longest connected disjoint chain per try and distance cell, breaking ties by earliest "
-                "end then earliest predecessor. Adjacent joins successive observed eligible points. All endpoints "
-                "satisfy t <= corrected T1 and t <= first, as in the old yardstick. Distance is first minus end. "
-                "Far reader analyses require an answered try and finite values from every named read at both endpoints. "
-                "Measured starts may be off the prospective 256-token-origin grid. "
-                "The yardstick can use the try end when no first answer was recorded.",
+    "geometry":
+        "Use one longest connected disjoint chain per try and distance cell, breaking ties by earliest "
+        "end then earliest predecessor. Adjacent joins successive observed eligible points. All endpoints "
+        "satisfy t <= corrected T1 and t <= first, as in the old yardstick. Distance is first minus end. "
+        "Far reader analyses require an answered try and finite values from every named read at both endpoints. "
+        "Measured starts may be off the prospective 256-token-origin grid. "
+        "The yardstick can use the try end when no first answer was recorded.",
     "reliability": "Independently permute the eight outcomes at each point. Reuse that permutation whenever the "
                    "point is a shared endpoint. Average the two directional yardstick ranks over random splits. "
                    "One bootstrap multiplicity vector applies to all splits of a problem. The interval reflects "
@@ -455,12 +469,13 @@ ASSUMPTIONS = {
                   "at a two-sided 5% level under a normal equal-SE alternative. Half-width uses 1.96 SE. "
                   "Latent scale divides each by sqrt(projected label reliability), assuming the same classical "
                   "attenuation for both readers and unchanged eligible population. No multiplicity correction.",
-    "availability": "All eight stored tries of the eligible reader-training problems form the proxy pool. "
-                    "Raw lengths define the length strata. Grid starts at token 256 and stops at the stored cap. "
-                    "For answered tries use pool's first written answer, falling back to T1, and stop at T1. "
-                    "Unanswered or missing answer metadata contributes zero to box-relative capacity. "
-                    "Half-response counts also include unanswered tries. Problem shares within a length bin use "
-                    "problems having a try in that bin. Availability measures geometry before label ties or missing reads.",
+    "availability":
+        "All eight stored tries of the eligible reader-training problems form the proxy pool. "
+        "Raw lengths define the length strata. Grid starts at token 256 and stops at the stored cap. "
+        "For answered tries use pool's first written answer, falling back to T1, and stop at T1. "
+        "Unanswered or missing answer metadata contributes zero to box-relative capacity. "
+        "Half-response counts also include unanswered tries. Problem shares within a length bin use "
+        "problems having a try in that bin. Availability measures geometry before label ties or missing reads.",
     "cost": "Use development point rows only. trace_len and t are response-relative. gen_tokens covers v_out and "
             "q_out, so the pooled tokens per generation assumes equal mean lengths for value and action-conditioned "
             "continuations at the same remaining distance. Use left-closed distance bins, borrowing the nearest "
@@ -470,17 +485,28 @@ ASSUMPTIONS = {
             "expected token costs include rejected problems. Exclude prompt processing, grading and reader inference.",
 }
 SELECTION = {
-    "Uniform problems from the intended source": "Equal inclusion probabilities preserve that source distribution.",
-    "Fixed source quotas": "They change the source mix unless the quotas or analysis weights reproduce the target mix.",
-    "Filter by correctness, answer diversity or pass rate": "These rules select problems and tries by realized difficulty and can change the rank.",
-    "Uniform eligible tries and blocks": "Conditional on the stated eligible population and grid, the draw does not favor a reader or outcome.",
-    "Require J long, answered tries with S stretches": "This defines a length- and answer-conditioned population. Its rank need not transfer to all problems.",
-    "Require finite predictions from all readers": "This preserves pairing but can select tries with better reference coverage.",
-    "Choose points by reader value, uncertainty or measured change": "This selects on a predictor or its label and changes the ordering task.",
-    "Use a fixed token grid": "It does not use scores or grades. The grid origin and distance rule still define which parts of a try are represented.",
-    "Choose only variable measured changes": "The yardstick requires this to define a rank. Eligibility changes with n and can favor easier-to-order tries.",
-    "Choose continuation indices uniformly before grading": "Exchangeable continuations preserve the sampling law. Optional stopping on observed grades can change it.",
-    "Use development values or training-pool lengths as proxies": "Reader tuning and pool recruitment can change performance or yield on new problems.",
+    "Uniform problems from the intended source":
+        "Equal inclusion probabilities preserve that source distribution.",
+    "Fixed source quotas":
+        "They change the source mix unless the quotas or analysis weights reproduce the target mix.",
+    "Filter by correctness, answer diversity or pass rate":
+        "These rules select problems and tries by realized difficulty and can change the rank.",
+    "Uniform eligible tries and blocks":
+        "Conditional on the stated eligible population and grid, the draw does not favor a reader or outcome.",
+    "Require J long, answered tries with S stretches":
+        "This defines a length- and answer-conditioned population. Its rank need not transfer to all problems.",
+    "Require finite predictions from all readers":
+        "This preserves pairing but can select tries with better reference coverage.",
+    "Choose points by reader value, uncertainty or measured change":
+        "This selects on a predictor or its label and changes the ordering task.",
+    "Use a fixed token grid":
+        "It does not use scores or grades. The grid origin and distance rule still define which parts of a try are represented.",
+    "Choose only variable measured changes":
+        "The yardstick requires this to define a rank. Eligibility changes with n and can favor easier-to-order tries.",
+    "Choose continuation indices uniformly before grading":
+        "Exchangeable continuations preserve the sampling law. Optional stopping on observed grades can change it.",
+    "Use development values or training-pool lengths as proxies":
+        "Reader tuning and pool recruitment can change performance or yield on new problems.",
 }
 
 
@@ -506,26 +532,31 @@ def main():
     args.design = args.design or DESIGNS
     if any(p < 2 or j < 1 or s < 3 or n < 1 for p, j, s, n in args.design):
         parser.error("a design needs P >= 2, J >= 1, S >= 3 and n >= 1")
+
     points, meta = score_points("old")
     keys = ["prompt_id", "g"]
     categories = meta.set_index(keys).cat.reindex(pd.MultiIndex.from_frame(points[keys]))
     points = points.assign(answered=categories.to_numpy() >= 0)
+
     folder = A_ROOT / "adapter/eval_iter"
     files = [f"{folder}/{tag.split(':')[0]}/score_old.values.npz" for tag in NAMES]
     readers = np.stack([saved_values(f"{path}:{mode}", points.trace_id.to_numpy(str), points.t.to_numpy())
                         for path, mode in zip(files, ["on"]*len(TAGS) + ["off"])])
     measured = measure(points, readers, args)
     curve = cost_curve(points)
+
     tries, requested = training_tries()
     capacities_by_length = {w: capacities(tries, w) for w in LENGTHS}
     available = [dict(width=w, early=rule, by_length=availability(tries, counts))
                  for w, rules in capacities_by_length.items() for rule, counts in rules.items()]
+
     designs = []
     for (p, j, s, n), w in product(args.design, LENGTHS):
         costs = design_cost(tries, capacities_by_length[w][FAR], curve, p, j, s, n, w)
         for metric in METRICS[len(NAMES):len(NAMES)+2]:
             estimate = project(calibration(measured, w, (j, s)), p, n, metric)
             designs.append(dict(P=p, tries=j, stretches=s, n=n, width=w, contrast=metric, **estimate, **costs))
+
     cells = [dict(length_rule=name, distance=cell, quota=quota, **v)
              for (name, cell, quota), v in measured.items()]
     report = dict(dataset="old", points=len(points), measured_problems=points.prompt_id.nunique(),
@@ -533,15 +564,16 @@ def main():
                   training_problem_ids_requested=requested, stored_training_problems=tries.prompt_id.nunique(),
                   inputs=dict(values=dict(zip(NAMES, files)), index=str(CF / "index.parquet"),
                               training_cache=str(A_ROOT / "cache_cue")),
-                  source_lines=dict(development="src/credit/data.py:278", pool="src/credit/data.py:129",
-                                    tries="src/credit/data.py:180", distance="src/credit/evaluate.py:31",
-                                    rank="scripts/tmp_ssl-diag/yardstick.py:37",
-                                    disjoint="scripts/tmp_ssl-diag/step_correction_error.py:63",
-                                    tokens="src/shape_rl/rollout.py:204"),
+                  source_lines=dict(development="src/credit/data.py::score_points", pool="src/credit/data.py::pool",
+                                    tries="src/credit/data.py::load_tries", distance="src/credit/evaluate.py::kind_of",
+                                    rank="src/credit_studies/yardstick.py::per_problem",
+                                    disjoint="src/credit_studies/span_change/step_correction_error.py::chain_spans",
+                                    tokens="src/shape_rl/rollout.py::branch_chunk"),
                   seed=args.seed, splits=args.splits, draws=args.draws, bootstrap=args.bootstrap,
                   assumptions=ASSUMPTIONS, selection=SELECTION, cells=cells, availability=available,
                   distance_cost_bins=curve.assign(lower_inclusive=DISTANCES[curve.index]).to_dict("records"),
                   cost_bin_edges=DISTANCES, designs=designs)
+
     args.output.write_text(json.dumps(json_value(report), indent=1, allow_nan=False) + "\n")
     columns = ["P", "tries", "stretches", "n", "width", "contrast", "calibration", "observed_scale_half_width",
                "latent_scale_mde80", "eligible_pool_problems", "total_tokens"]

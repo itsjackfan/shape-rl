@@ -1,4 +1,8 @@
-"""Frozen cue reader on policy tokens. G tries, D features, A answered peers, Q readout coefficients."""
+"""Estimate value, the chance that a sampled response ends correctly, from other responses to the same problem (peers).
+The reader applies a trained adapter to an appended answer prompt and maps state similarities to answer-category logits.
+
+G sampled responses, B batched states, D hidden features, A answered peers, Q readout coefficients.
+"""
 import re
 from collections import Counter
 from functools import lru_cache
@@ -23,7 +27,7 @@ def _equivalent(a, b):
 
 
 def categories(answers):
-    """Connected components under the historical bidirectional math equivalence."""
+    """Group answers linked by a math match in either direction. Missing answers receive category -1."""
     keys = [None if a is None else _normalized(a) for a in answers]
     unique = sorted(set(keys) - {None})
     labels = {a: i for i, a in enumerate(unique)}
@@ -36,7 +40,8 @@ def categories(answers):
 
 
 def unmatched_grades(groups):
-    """One prior per problem, from singleton answered categories of all other problems."""
+    """Return each group's prior grade for an answer absent from its bank. Pool individual singleton grades
+    from groups of other problems. Exclude all groups with the same prompt tokens. Use 0.5 if the pool is empty."""
     totals, problem_of = {}, {}
     for group, rows in groups.items():
         problem = tuple(rows[0][0])
@@ -52,8 +57,12 @@ def unmatched_grades(groups):
 
 
 def peer_values(points, references, answers, grades, query, stats, params_Q, unmatched, handle=None):
-    """Raw values at query positions with an answered peer at the same position. Two answered PEERS are needed:
-    the query's own ending must not decide whether its prefix gets a value."""
+    """Score a stored query position when at least two answered peers supply references and at least one of those
+    peers has a stored interior state at that exact position.
+    Excluding the query from both counts keeps its final answer from determining eligibility. Centre its cue state
+    on the same-position peers and the end states on the reference bank. Return {response token count: value}
+    for eligible positions. Each answer probability weights its category's mean grade, with unmatched as the
+    prior grade for the probability assigned to answers outside the bank."""
     peers = [j for j, ref in enumerate(references) if j != query and ref is not None]
     if len(peers) < 2:
         return {}
@@ -84,6 +93,9 @@ def peer_values(points, references, answers, grades, query, stats, params_Q, unm
 
 
 class GridReader:
+    """Load a cue-only checkpoint with the active fast-kernel fingerprint. Supply its separate readout file
+    with the prefix and reference statistics xmu, xsd, amu and asd.
+    """
     def __init__(self, checkpoint, readout, device, flop_model):
         from credit import kernels
         from credit.encoder import CUE, Encoder, MODEL
@@ -113,14 +125,14 @@ class GridReader:
             print(f"[reader] kernel fingerprint {pin}", flush=True)
 
     def _charge(self, before, count, cue=False):
-        # Encoder requests one output logit vector per forward, including cache extensions.
+        # The output head scores one token per forward call, regardless of input length.
         p = self.cost.P - self.head_params + (self.adapter_params if cue else 0)
         attn = 2 * self.cost.F * self.cost.A * count * (2 * before + count + 1)
         self.flops += 2 * (p * count + self.head_params) + attn
 
     @torch.inference_mode()
     def _states(self, rows):
-        """Advance each cache once. Batch cue branches at successive grid and reference positions."""
+        """Return cue states at interior grid points and a final reference state for each response with an answer."""
         points, refs = [{} for _ in rows], [None] * len(rows)
         caches, ends = [], []
         for prompt, prefix, arg, _ in rows:
@@ -152,6 +164,8 @@ class GridReader:
         return points, refs
 
     def values(self, rows, unmatched, smoke=False):
+        """Read one problem's (prompt tokens, response prefix tokens, answer or None, grade) rows in try order.
+        Return one position-to-value map per try and a list of absolute endpoint errors from the optional check."""
         points, refs = self._states(rows)
         answers = [row[2] for row in rows]
         grades = [row[3] for row in rows]
@@ -163,7 +177,7 @@ class GridReader:
 
     @torch.inference_mode()
     def _compare_offline(self, rows, values, read):
-        """Independent offline cache and cue path on a common query prefix and peer bank."""
+        """Read states again for the first span with unequal predictions. Return absolute errors at its endpoints."""
         from .evaluate import _state_pairs
 
         spans = [(i, t - STEP, t) for i, points in enumerate(values) for t in points

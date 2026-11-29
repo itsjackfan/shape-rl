@@ -1,5 +1,5 @@
 # @package _global_
-# The reader checkpoint identifies the source of the split. SampledStep uses policy values only.
+# Exclude the answer predictor's training problems from the split. Continuation samples supply the value estimates.
 wandb:
   eval_step_metric: test/step
 data:

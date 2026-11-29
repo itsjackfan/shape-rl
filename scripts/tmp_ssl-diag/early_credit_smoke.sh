@@ -1,4 +1,7 @@
 #!/bin/bash
+# Submit a one-GPU sampling check for the first N problems in the ID list and print its job ID.
+# Usage: bash scripts/tmp_ssl-diag/early_credit_smoke.sh IDS N OUT ROLLOUT
+# N is 1 to 4. OUT must have no existing dataset manifest so the check counts every request on this invocation.
 set -euo pipefail
 if [[ $# != 4 ]]; then
     echo "Usage: $0 IDS N OUT ROLLOUT" >&2

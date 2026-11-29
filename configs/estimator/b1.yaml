@@ -1,4 +1,5 @@
 defaults: [_head, _self_]
-# B1: entropy only: logistic regression on (entropy, logprob) of the prefix's last token.
+# Fit logistic regression to two standardized features from the distribution that produced the last prefix token:
+# its entropy and the log probability of the token actually used.
 kind: scalar
-head: {lr: 1.0e-2}  # higher lr for the 2-feature head
+head: {lr: 1.0e-2}

@@ -1,4 +1,12 @@
-"""Early-stretch eligibility from saved tries. No continuation labels are needed."""
+"""Count eligible spans, the tokens between two selected positions in a sampled response, before its answer.
+A span qualifies when its end is at or before the cutoff. pre_answer uses the first written appearance of the
+boxed answer, falling back to the box. fraction multiplies that offset by early_fraction. pre_box uses the box
+start. The paragraph guard also requires the span to end by the start of the anchor's paragraph. For short
+answers, written_min_chars can switch the anchor to the box before either calculation.
+
+Coverage needs only the saved try. Each rule counts it once in all, once by answer type and once by its own outcome.
+The 0, 1, 2 and 3_or_more columns count tries by eligible span count, including unboxed tries in the zero column.
+"""
 import re
 
 COVERAGE_DEFAULTS = dict(early_rule="fraction", early_fraction=0.5, paragraph_guard=True,
@@ -15,7 +23,7 @@ def _anchor(record, cfg):
 
 
 def early_limit(record, cfg):
-    """Last eligible offset, -1 for an unboxed try, or None for a missing legacy guard."""
+    """Return the last eligible offset, -1 for an absent answer, or None if the required paragraph offset is missing."""
     onset, guard = _anchor(record, cfg)
     if onset is None:
         return -1
@@ -53,7 +61,7 @@ def _answer_group(answer):
 
 
 class EarlyCoverage:
-    """Count each planned try once per rule, including tries with zero eligible stretches."""
+    """Count each response once per cutoff rule, including responses with zero eligible spans."""
 
     def __init__(self, cfg):
         groups = ("all", "one_digit_integer", "answer_longer_than_2", "other_answer",

@@ -1,4 +1,6 @@
-"""Train loaders: one function per dataset -> Dataset with columns {prompt (chat messages), answer (str), suite (str)}."""
+"""Build datasets of chat prompts, reference answers and suite names. Filters can reserve problems used to train
+the reader, a predictor of answer categories from hidden states. Each row has a prompt (chat messages), an
+answer (reference string) and a suite name. The answer-diverse split also carries prompt_id and near-duplicate group."""
 import hashlib
 import json
 from pathlib import Path
@@ -28,12 +30,18 @@ def gsm8k(split="train"):
     import datasets
 
     ds = datasets.load_dataset("openai/gsm8k", "main", split=split)
-    return ds.map(lambda x: {"prompt": _chat(x["question"]), "answer": x["answer"].split("####")[-1].strip(), "suite": "math"},
-                  remove_columns=ds.column_names)
+    return ds.map(
+        lambda x: {
+            "prompt": _chat(x["question"]),
+            "answer": x["answer"].split("####")[-1].strip(),
+            "suite": "math"
+        },
+        remove_columns=ds.column_names
+    )
 
 
 def math(split="train"):
-    """Gold = last \\boxed answer of the solution; rows without one (or with an empty one) are dropped."""
+    """Use the last boxed answer as the reference and drop solutions with a missing or empty answer."""
     import datasets
     from shape_rl.rewards import last_boxed
 
@@ -44,15 +52,15 @@ def math(split="train"):
 
 
 def norm_problem(q: str) -> str:
-    """Normalized problem text for de-duplication and overlap checks: lower case, $ \\ { } as spaces, runs of space as one."""
+    """Normalize case, math delimiters and whitespace to match duplicate problems."""
     import re
 
     return re.sub(r"\s+", " ", re.sub(r"[$\\{}]", " ", q.lower())).strip()
 
 
 def _competition(rows, exclude):
-    """[(problem, answer)] -> Dataset: one row per distinct normalized problem (first kept), minus the problems whose normalized
-    text is listed in `exclude` (a JSON list; copies of evaluation problems, scripts/tmp_ssl-diag/dataset_check.py)."""
+    """Read (problem, answer) pairs. Keep the first occurrence of each normalized problem. The optional exclusion
+    file is a JSON list of strings already normalized with norm_problem."""
     import datasets
 
     drop = set(json.loads(open(exclude).read())) if exclude else set()
@@ -66,38 +74,45 @@ def _competition(rows, exclude):
 
 
 def deepscaler(exclude: str | None = None):
-    """DeepScaleR-Preview (agentica-org; competition problems such as AIME and AMC, about 39,000 distinct) with its answers."""
     import pandas as pd
     from huggingface_hub import hf_hub_download
 
-    df = pd.read_json(hf_hub_download("agentica-org/DeepScaleR-Preview-Dataset", "deepscaler.json", repo_type="dataset"))
+    df = pd.read_json(
+        hf_hub_download("agentica-org/DeepScaleR-Preview-Dataset", "deepscaler.json", repo_type="dataset")
+    )
     return _competition(zip(df.problem, df.answer), exclude)
 
 
-DAPO_HEAD = ("Solve the following math problem step by step. The last line of your response should be of the form Answer: $Answer "
-             "(without quotes) where $Answer is the answer to the problem.\n\n")
+DAPO_HEAD = (
+    "Solve the following math problem step by step. The last line of your response should be of the form Answer: $Answer "
+    "(without quotes) where $Answer is the answer to the problem.\n\n"
+)
 DAPO_TAIL = "\n\nRemember to put your answer on its own line after \"Answer:\"."
 
 
 def dapo17k(exclude: str | None = None):
-    """DAPO-Math-17k (BytedTsinghua-SIA; 17,006 distinct problems with integer answers; the published file repeats each about
-    105 times) without its answer-format instruction, so every set uses MATH_PROMPT."""
+    """Strip the dataset's answer-format instruction before applying the shared math prompt."""
     import pandas as pd
     from huggingface_hub import hf_hub_download
 
-    df = pd.read_parquet(hf_hub_download("BytedTsinghua-SIA/DAPO-Math-17k", "data/dapo-math-17k.parquet", repo_type="dataset"))
-    rows = ((m[0]["content"].removeprefix(DAPO_HEAD).removesuffix(DAPO_TAIL), r["ground_truth"]) for m, r in zip(df.prompt, df.reward_model))
+    df = pd.read_parquet(
+        hf_hub_download("BytedTsinghua-SIA/DAPO-Math-17k", "data/dapo-math-17k.parquet", repo_type="dataset")
+    )
+    rows = (
+        (m[0]["content"].removeprefix(DAPO_HEAD).removesuffix(DAPO_TAIL), r["ground_truth"])
+        for m, r in zip(df.prompt, df.reward_model)
+    )
     return _competition(rows, exclude)
 
 
-def by_solve_rate(sources: dict, rollouts: str, cap: int, lo: float = 0.0, hi: float = 1.0, passes: int = 1, seed: int = 0):
-    """The source prompts whose base-model solve rate r satisfies lo < r < hi (default: solved sometimes, not always).
-    r = mean RL reward of the stage-A samples of a rollout dataset (shape_rl.rollout, `<rollouts>/rollout/s*.prompts.parquet`)
-    under the response cap `cap`: a sample scores 1 if it is graded correct and has <= cap tokens (its stop token included),
-    so a sample that a larger rollout cap let finish counts as truncated, as in training. Prompts without samples are dropped.
-    passes > 1: the kept set `passes` times, each copy in its own seeded order (seed + p), concatenated. Use it with
-    train.shuffle_dataset=false and one epoch: the trainer then reads the passes in order, and a requeue resumes at the exact
-    position (TRL's sampler starts its shuffle again from the seed after a resume, so later epochs would not)."""
+def by_solve_rate(
+    sources: dict, rollouts: str, cap: int,
+    lo: float = 0.0, hi: float = 1.0, passes: int = 1, seed: int = 0
+):
+    """Keep prompts with lo < success rate < hi in the saved prompt shards. Divide the number of correct tries
+    within cap by all sampled tries, counting the stop token toward cap. Truncated and over-cap tries count as
+    failures. A source prompt needs matching samples. For multiple passes, copy and shuffle the retained set
+    with seed + pass index. Use one epoch without trainer shuffling to preserve this order across restarts."""
     import glob
 
     import datasets
@@ -120,7 +135,7 @@ def load_train(train_cfg):
 
 
 def chat_prompt_ids(tok, messages, chat_template_kwargs) -> list[int]:
-    """Token ids of the chat-templated prompt with the generation prompt (the policy input in rollout, RL and eval)."""
+    """Include the generation prompt from the chat template and avoid adding special tokens twice."""
     text = tok.apply_chat_template(list(messages), tokenize=False, add_generation_prompt=True, **chat_template_kwargs)
     return tok(text, add_special_tokens=False).input_ids
 
@@ -147,7 +162,8 @@ def file_sha256(path):
 
 
 def answer_diverse_candidates(cache, split, pool):
-    """One candidate per eligible prompt, and one per recorded group on validation."""
+    """Require eight sampling indices and at least two answer categories per prompt.
+    In validation keep one prompt from each near-duplicate group."""
     import pandas as pd
 
     pool = pool[(pool.out == "") & (pool.split == split) & pool.source.isin(["math", "gsm8k"])]
@@ -219,6 +235,8 @@ class ReaderExclusions:
                     code=cfg.get("code"), kernels=kernels.fingerprint())
 
     def split(self, pool, candidates, split):
+        """Remove reader training IDs, their near-duplicate groups and extra excluded IDs from the training split.
+        Validation must already be disjoint. Return the retained rows and counts by the first matching exclusion."""
         trained = self.record
         groups = pool.set_index("prompt_id").group.reindex(trained["prompt_ids"])
         if groups.isna().any() or set(groups) != set(trained["groups"]):
@@ -235,7 +253,9 @@ class ReaderExclusions:
 
         counts = dict(before=len(candidates), removed_by_id=int(by_id.sum()), removed_by_group=int(by_group.sum()),
                       removed_by_extra_id=int(extra.sum()), left=len(left))
-        provenance = dict(reader_training_list=str(self.path), checkpoint=str(self.checkpoint_path), split=split, **counts)
+        provenance = dict(
+            reader_training_list=str(self.path), checkpoint=str(self.checkpoint_path), split=split, **counts
+        )
         return left, provenance
 
     def dataset(self, cache, split):
@@ -256,7 +276,7 @@ class ReaderExclusions:
 
 
 def answer_diverse(cache, reader_training_list, reader_checkpoint, split="train"):
-    """Clean MATH/GSM8K prompts with two distinct answered categories among eight stored tries."""
+    """Return math prompts with diverse sampled answers and enforce exclusions from reader training."""
     return ReaderExclusions(reader_training_list, reader_checkpoint).dataset(cache, split)
 
 
@@ -265,8 +285,12 @@ def is_sampled_credit(cfg):
 
 
 def is_pilot(cfg):
-    return ("first_box_draws" in cfg.get("eval", {}) or "answer_diverse" in (OmegaConf.select(cfg, "data.train") or {})
-            or is_sampled_credit(cfg) or OmegaConf.select(cfg, "objective.estimator._target_") == "shape_rl.advantage.ConservedStep")
+    return (
+        "first_box_draws" in cfg.get("eval", {})
+        or "answer_diverse" in (OmegaConf.select(cfg, "data.train") or {})
+        or is_sampled_credit(cfg)
+        or OmegaConf.select(cfg, "objective.estimator._target_") == "shape_rl.advantage.ConservedStep"
+    )
 
 
 def pilot_output_root(cfg):
@@ -286,7 +310,10 @@ def pilot_reader(cfg):
     if list(cfg.data.get("train", {})) != ["answer_diverse"]:
         raise ValueError("step credit requires reader-disjoint prompts")
     source = cfg.data.train.answer_diverse
-    if not is_sampled_credit(cfg) and Path(source.reader_checkpoint).resolve() != Path(cfg.objective.estimator.checkpoint).resolve():
+    if (
+        not is_sampled_credit(cfg)
+        and Path(source.reader_checkpoint).resolve() != Path(cfg.objective.estimator.checkpoint).resolve()
+    ):
         raise ValueError("data and estimator name different reader checkpoints")
     reader = ReaderExclusions(source.reader_training_list, source.reader_checkpoint)
     if cfg.get("exclusion_list_sha256") != reader.digest:
@@ -308,7 +335,8 @@ def pilot_datasets(cfg, reader):
 
 
 def policy_reader_identity(cfg, reader, config_path, checkpoint, *, training=False):
-    """Compare the requested reader with the policy's first-launch record before writing run outputs."""
+    """Return the reader identity and check it against saved policy settings when resuming or evaluating a
+    checkpoint."""
     identity = reader.identity(cfg) if reader else None
     if not config_path.exists():
         if reader and checkpoint:

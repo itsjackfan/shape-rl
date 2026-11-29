@@ -1,11 +1,16 @@
-"""Offline advantage estimators on frozen last-layer states (state indexing: encode.py; labels: rollout.py).
+"""Fit and score predictors of the chance of a correct answer from a prefix, a sampled response cut at a token position.
+Save predictions and fitted heads using success rates weighted by the number of finished continuations.
 
-A prefix-value estimator f maps a state to P(success | prefix). For branch row i, slot 0 is h_v = h(s_t) and slot 1 + j is
-h_q[:, j] = h(s_t, a_j), so V_pred = f(slot 0), Q_pred(a_j) = f(slot 1 + j), A_pred = Q_pred - V_pred.
-Labels: success rate over finished continuations (truncated ones excluded), weight = number finished.
-Contrastive projections: contrastive.py. Metrics and noise ceilings: ssl_metrics.py.
-Shapes: N = branch rows, S = 1 + A slots, D = state dim, Z = projection dim, I = labelled items (rows x slots).
-"""
+N branch rows, S slots, D hidden features, Z projected features, I labelled row-slot pairs, M draws per slot.
+Slot 0 precedes the sampled token, and slot 1 + j follows candidate token j. The same predictor f supplies
+V = f(slot 0) and Q_j = f(slot 1 + j). The predicted advantage for token j is Q_j - V.
+Each slot's target is successes / finished draws. Slots without a finished draw supply no supervised target.
+
+pred_seed*.npy holds float32 probabilities in branch-index and slot order. Hidden-state estimators also export
+head_seed*.pt with the architecture, standardization and fitted weights for use during policy training.
+metrics.json holds test scores by seed, their mean and population standard deviation, validation scores by seed
+and their mean, and test-label noise ceilings with prompt-resampled intervals.
+Usage: python -m shape_rl.ssl ablation=NAME ssl.data=DATASET [Hydra overrides]"""
 import json
 import time
 from pathlib import Path
@@ -28,7 +33,8 @@ DEV = "cuda" if torch.cuda.is_available() else "cpu"
 
 
 def load(d):
-    """-> index df, states h_NSD (bf16, index order), successes and finished counts [N, S], outcome codes [N, S, M]."""
+    """Return the branch index, states in index order, success and finish counts per slot, and individual outcome
+    codes. States have shape (N, S, D) and dtype bfloat16. The counts have shape (N, S) and the codes (N, S, M)."""
     idx = pd.read_parquet(d / "index.parquet")
     h = None
     for f, g in idx.groupby("states", sort=False):
@@ -37,23 +43,29 @@ def load(d):
         h = h if h is not None else torch.empty(len(idx), *x_NSD.shape[1:], dtype=torch.bfloat16)
         h[torch.as_tensor(g.index.values)] = x_NSD
     S = h.shape[1]
-    o_NSM = np.concatenate([np.stack(idx.v_out.values)[:, None], np.stack(idx.q_out.values).reshape(len(idx), S - 1, -1)], 1)
+    o_NSM = np.concatenate([
+        np.stack(idx.v_out.values)[:, None],
+        np.stack(idx.q_out.values).reshape(len(idx), S - 1, -1)
+    ], 1)
     return idx, h, (o_NSM == 1).sum(-1), (o_NSM >= 0).sum(-1), o_NSM
 
 
 def scalar_feats(idx, S):
-    """B1 features per slot: entropy of the distribution that produced the prefix's last token and that token's logprob."""
+    """Pair the entropy of the distribution predicting the last token in each slot with that token's log probability."""
     lp = np.stack(idx.action_logprobs.values)
     ent = np.repeat(idx.entropy.values[:, None], S - 1, 1)
     return np.stack([np.concatenate([idx.entropy_prev.values[:, None], ent], 1),
-                     np.concatenate([idx.logprob_prev.values[:, None], lp], 1)], -1)  # [N, S, 2]
+                     np.concatenate([idx.logprob_prev.values[:, None], lp], 1)], -1)
 
 
 def fit_head(x_tr, y_tr, w_tr, x_va, y_va, w_va, E, hidden):
-    """Weighted BCE on soft labels; linear if hidden == 0 else 1-hidden-layer MLP; early stop on val loss. E = estimator.head."""
+    """Minimize binary cross-entropy weighted by finished continuation counts.
+    Use validation loss for early stopping. If no head qualifies, predict the training base rate."""
     net = (nn.Linear(x_tr.shape[1], 1) if hidden == 0 else mlp(x_tr.shape[1], hidden, 1)).to(x_tr.device)
-    with torch.no_grad():  # start at the train base rate
-        (net if hidden == 0 else net[-1]).bias.fill_(torch.logit(((y_tr * w_tr).sum() / w_tr.sum()).clamp(1e-3, 1 - 1e-3)).item())
+    with torch.no_grad():
+        (net if hidden == 0 else net[-1]).bias.fill_(
+            torch.logit(((y_tr * w_tr).sum() / w_tr.sum()).clamp(1e-3, 1 - 1e-3)).item()
+        )
     opt = torch.optim.AdamW(net.parameters(), lr=E.lr, weight_decay=E.weight_decay)
     loss = lambda x, y, w: (F.binary_cross_entropy_with_logits(net(x)[:, 0], y, reduction="none") * w).sum() / w.sum()
     best, state, bad = float("inf"), None, 0
@@ -72,14 +84,14 @@ def fit_head(x_tr, y_tr, w_tr, x_va, y_va, w_va, E, hidden):
         elif (bad := bad + 1) >= E.patience:
             break
     net.load_state_dict(state or start)
-    if state is None:  # no val gain (e.g. an empty val set): predict the train base rate
+    if state is None:  # Without a usable validation score, a zero output weight predicts the training base rate.
         with torch.no_grad():
             (net if hidden == 0 else net[-1]).weight.zero_()
     return net.eval()
 
 
 def kmeans(x, K, iters, seed):
-    """Lloyd's k-means from K random items (fewer if there are fewer items); an empty cluster keeps its center."""
+    """Initialize centers from distinct training indices. Empty clusters keep their centers."""
     gen = torch.Generator(device="cpu").manual_seed(seed)
     c = x[torch.randperm(len(x), generator=gen)[:K].to(x.device)].clone()
     K = len(c)
@@ -89,18 +101,17 @@ def kmeans(x, K, iters, seed):
     return c
 
 
-# ---- estimators: each returns p_NS, predicted P(success) for every row and slot
 
 
 def batched(fn, X_NSD):
-    """fn over all rows and slots in blocks of 65536 items -> [N, S, ...]."""
+    """Apply fn to flattened states without gradients and restore the row and slot dimensions."""
     with torch.no_grad():
         return torch.cat([fn(x) for x in X_NSD.flatten(0, 1).split(65536)]).view(*X_NSD.shape[:2], -1)
 
 
 def kmeans_readout(z_NSZ, y_NS, w_NS, tr, E, seed):
-    """C3: k-means on the train items' z; a cluster's value = its weighted mean success (one pseudo-count at the train mean).
-    -> advantage.ClusterReadout, the readout that the RL estimator (HiddenKMeans) loads."""
+    """Fit centers to training states and estimate success in each cluster with one pseudo-observation at the
+    training mean."""
     c = kmeans(z_NSZ[tr], E.clusters, E.kmeans_iters, seed)
     ro = ClusterReadout(c.shape[1], len(c)).to(DEV)
     ro.centers.copy_(c)
@@ -112,8 +123,11 @@ def kmeans_readout(z_NSZ, y_NS, w_NS, tr, E, seed):
 
 
 def head_spec(data, readout, g_net, E):
-    """The RL starting head (advantage.ValueHead layout: standardization, optional projection, readout)."""
-    sd = {"mu": data["mu"].cpu(), "sd": data["sd"].cpu(), **{f"readout.{k}": v.cpu() for k, v in readout.state_dict().items()}}
+    """Package the normalization statistics, projection and output layer needed to reconstruct the estimator."""
+    sd = {
+        "mu": data["mu"].cpu(), "sd": data["sd"].cpu(),
+        **{f"readout.{k}": v.cpu() for k, v in readout.state_dict().items()}
+    }
     if g_net is not None:
         sd.update({f"proj.{k}": v.cpu() for k, v in g_net.state_dict().items()})
     return {"D": data["X"].shape[-1], "proj": OmegaConf.to_container(E.proj) if g_net is not None else None,
@@ -122,10 +136,9 @@ def head_spec(data, readout, g_net, E):
 
 
 def estimate(data, E, seed):
-    """-> (p_NS, RL head spec or None). B0 pass rate; B1 scalar features; B2/B3 linear/MLP head on h; C0-C2 contrastive
-    projection + linear readout; C3 k-means on the projection (cluster-mean readout). B1 and B0 export no head."""
+    """Return one success probability per row and slot, plus a reusable head for estimators that take hidden states."""
     torch.manual_seed(seed)
-    if E.kind == "pass_rate":  # B0: GRPO's per-prompt baseline, the same value for every prefix of a prompt
+    if E.kind == "pass_rate":
         return np.repeat(data["idx"].pass_rate.values[:, None], data["X"].shape[1], 1), None
     X, g_net = data["scalar"] if E.kind == "scalar" else data["X"], None
     if E.kind in ("contrastive", "kmeans"):
@@ -141,13 +154,17 @@ def estimate(data, E, seed):
 
 
 def prepare(cfg):
-    """Standardized states, labels, train/val item masks, confounds and the contrastive sampling tables."""
+    """Standardize features using training rows and select labelled slots by split. A slot needs a finished
+    continuation."""
     idx, h_NSD, succ, fin, o = load(Path(cfg.output_root) / cfg.ssl.data)
     tr_rows, va_rows = (idx.split.values == s for s in ("train", "val"))
     h_tr = h_NSD[torch.as_tensor(tr_rows)].float().flatten(0, 1)
     mu, sd = h_tr.mean(0), h_tr.std(0) + 1e-4
     sc = scalar_feats(idx, h_NSD.shape[1])
-    sc = (sc - sc[tr_rows].reshape(-1, 2).mean(0)) / sc[tr_rows].reshape(-1, 2).std(0)
+    sc = (
+        (sc - sc[tr_rows].reshape(-1, 2).mean(0))
+        / sc[tr_rows].reshape(-1, 2).std(0)
+    )
     item = lambda rows: torch.as_tensor(rows[:, None] & (fin > 0), device=DEV)
     R, trunc = rate(succ, fin), (o == -1).mean(-1)
     code = pd.factorize(idx.prompt_id)[0]
@@ -162,7 +179,6 @@ def prepare(cfg):
 
 
 def across_seeds(per_seed, fn):
-    """{metric: fn over seeds} from {seed: {metric: value}}."""
     return {k: float(fn([m[k] for m in per_seed.values()])) for k in next(iter(per_seed.values()))}
 
 
@@ -173,13 +189,13 @@ def run(cfg):
     data = prepare(cfg)
     test, val = ((data["idx"].split == s).values for s in ("test", "val"))
     res = {"ceiling": ceiling(data, test), "ceiling_ci95": ceiling_ci(data, test, cfg.ssl.ceiling_boot),
-           "seeds": {}, "val_seeds": {}}  # val: model choices (C3's representation)
+           "seeds": {}, "val_seeds": {}}
     for seed in cfg.ssl.seeds:
         t0 = time.time()
         p_NS, head = estimate(data, cfg.estimator, seed)
         res["seeds"][seed], res["val_seeds"][seed] = metrics(p_NS, data, test), metrics(p_NS, data, val)
         np.save(out / f"pred_seed{seed}.npy", p_NS.astype(np.float32))
-        if head is not None:  # the RL estimator's starting head (advantage.HiddenValue init)
+        if head is not None:
             torch.save(head, out / f"head_seed{seed}.pt")
         print(f"[ssl] {cfg.ablation} seed {seed}: {res['seeds'][seed]} ({time.time() - t0:.0f}s)", flush=True)
     res.update(mean=across_seeds(res["seeds"], np.mean), std=across_seeds(res["seeds"], np.std),

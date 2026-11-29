@@ -1,5 +1,7 @@
 #!/bin/bash
-# Once per synced worktree on a FASRC login node, and after dependency changes: bash cluster/setup.sh
+# Install cluster dependencies and download the checkpoints named in the model configurations.
+# Run once per synced worktree and again when its dependencies change. Jobs use the environment without syncing it.
+# Usage: bash cluster/setup.sh
 set -euo pipefail
 cd "$(dirname "$0")/.."
 uv sync --extra cluster

@@ -1,0 +1,156 @@
+"""Test whether two prefixes point to their own answers using the same bank of peer ending states. A prefix is
+a try cut at a token position. Holding both tries out of the bank and the centring peers keeps the counts and centre
+identical even when one answer is unique. The tries must give different answers and leave at least two references.
+Match pre-answer positions within 128 tokens and within the same remaining-distance band (up to 256, 257 to 1,024,
+or over 1,024 tokens). Both readouts use the first prefix's position.
+
+Let s_i(A) be the mean cosine of try i's centred cue state with the bank's centred references for answer A.
+If the bank contains both answers A and B, identity scores the margin s_i(A)-s_i(B) + s_j(B)-s_j(A), where
+i gives A and j gives B. The one-answer test scores s_i(A)-s_j(A) and s_j(B)-s_i(B) separately.
+If only A is present, compare its score across queries, then compare the best score over all named answers.
+Both tests expect the represented query to score higher. The unseen-probability test expects the absent query
+to receive more unseen mass. A match readout includes each query's mismatch with this bank.
+
+Usage: python -m credit_studies.peer_banks.fixed_bank OUT_JSON ENTRY ...
+ENTRY is NAME=STATES_FOLDER,CHECKPOINT_PT or NAME=STATES_FOLDER,off for adapter off. Each test gives a win for
+the expected ordering, half for a tie and zero otherwise. Chance is one half. OUT_JSON gives the equally weighted
+mean of problem win rates, a 95% interval from 2,000 problem resamples, and problem and pair counts per band.
+
+Dimensions: N points, A bank references, C answers, D features, Q readout coefficients, P problems, R resamples.
+"""
+import json
+import sys
+from itertools import combinations
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import torch
+
+from credit_studies.peer_readout.coverage_credit import open_read
+from credit import evaluate
+from credit.data import A_ROOT, score_points
+from credit.estimator import Readout
+
+BINS = ('<=256', '257-1,024', '>1,024')
+TESTS = ('identity', 'identity, one answer', 'coverage, the known answer', 'coverage, best match',
+         'coverage, unseen probability')
+
+
+def scores(x_D, centred_AD, categories_A):
+    """Return the mean centred cosine similarity for each answer, in sorted answer order."""
+    cosine_A = (centred_AD @ x_D) / (np.linalg.norm(centred_AD, axis=1) * np.linalg.norm(x_D) + 1e-9)
+    answers = sorted(set(categories_A))
+    return np.array([cosine_A[categories_A == c].mean() for c in answers]), answers
+
+
+def unseen(score_C, count_C, t, q_Q, term=None):
+    """Return the probability assigned to answers outside the bank, optionally using each query's mismatch term."""
+    logits_C = Readout.numpy_logits(q_Q, score_C, count_C, np.log1p(t / 256), term)
+    return 1 / np.exp(logits_C - logits_C[-1]).sum()
+
+
+def won(margin):
+    """Score a positive margin as a win, a zero margin as half a win, and a negative margin as a loss."""
+    return 0.5 * (np.sign(margin) + 1)
+
+
+def pair_outcomes(pair, bank, context):
+    """Score matched prefixes (responses cut at a token position) against identical counts and the same centring states.
+    Use the first prefix's position for both forecasts so the position term cannot distinguish them.
+    """
+    (i, j), (points_ND, anchors_AD, rows_of, t_N, gap_N, category_of, anchor_of, tries_N, q_Q, handle) = pair, context
+    references_AD = anchors_AD[[anchor_of[g] for g in bank]]
+    centred_AD, categories_A = references_AD - references_AD.mean(0), np.array([category_of[g] for g in bank])
+    counts = np.array([(categories_A == c).sum() for c in sorted(set(categories_A))], float)
+    inside = {g: category_of[g] in set(categories_A) for g in (i, j)}
+    others = [p for g in bank for p in rows_of[g]]
+    out = []
+    for p in rows_of[i]:
+        if not gap_N[p] > 0:
+            continue
+        cell = int(np.searchsorted([256, 1024], gap_N[p]))
+        partners = [q for q in rows_of[j] if abs(t_N[q] - t_N[p]) <= 128 and gap_N[q] > 0
+                    and int(np.searchsorted([256, 1024], gap_N[q])) == cell]
+        peers = evaluate._nearest([o for o in others if abs(t_N[o] - t_N[p]) <= 128], tries_N, t_N, p)
+        if not partners or not peers:
+            continue
+        q, bins = min(partners, key=lambda r: abs(t_N[r] - t_N[p])), [cell, cell]
+        centre_D = points_ND[peers].mean(0)
+        (s_i, answers), (s_j, _) = (scores(points_ND[r] - centre_D, centred_AD, categories_A) for r in (p, q))
+        if inside[i] and inside[j]:
+            a, b = answers.index(category_of[i]), answers.index(category_of[j])
+            out.append(('identity', BINS[bins[0]], won(s_i[a] - s_i[b] + s_j[b] - s_j[a])))
+            out += [('identity, one answer', BINS[bins[0]], won(d)) for d in (s_i[a] - s_j[a], s_j[b] - s_i[b])]
+        else:
+            best_in, best_out = (s_i.max(), s_j.max()) if inside[i] else (s_j.max(), s_i.max())
+            known = answers.index(category_of[i] if inside[i] else category_of[j])
+            sign = 1 if inside[i] else -1
+            out.append(('coverage, the known answer', BINS[bins[0]], won(sign * (s_i[known] - s_j[known]))))
+            terms = [None, None]
+            if handle is not None:
+                terms = [(np.asarray(handle['unseen']), evaluate._mismatch(
+                    points_ND[r], references_AD, categories_A, answers, handle)) for r in (p, q)]
+            u_i, u_j = (unseen(s, counts, t_N[p], q_Q, term) for s, term in zip((s_i, s_j), terms))
+            out.append(('coverage, best match', BINS[bins[0]], won(best_in - best_out)))
+            out.append(('coverage, unseen probability', BINS[bins[0]], won(sign * (u_j - u_i))))
+    return out
+
+
+def read_outcomes(points, meta, states, mode, q_Q, readout0, handle=None):
+    """Collect pair scores by test, distance to the first answer, and problem."""
+    point_key, anchor_key = ('on', 'aon') if mode == 'on' else ('off', 'aoff')
+    standard_ND = (states[point_key].astype(np.float32) - np.asarray(readout0['xmu'], np.float32)) / np.asarray(readout0['xsd'], np.float32)
+    anchors_AD = (states[anchor_key].astype(np.float32) - np.asarray(readout0['amu'], np.float32)) / np.asarray(readout0['asd'], np.float32)
+    where = {(str(k), int(t)): row for row, (k, t) in enumerate(zip(states['keys'], states['ts']))}
+    t_N, tries_N = points.t.values.astype(int), points.g.values.astype(int)
+    state_N = np.array([where.get((str(k), int(t)), -1) for k, t in zip(points.trace_id.values, t_N)])
+    points_ND = standard_ND[np.maximum(state_N, 0)]  # Missing rows are excluded before scoring.
+    gap_N = points['first'].values - t_N
+    out = {}
+    for problem, index in pd.Series(np.arange(len(points))).groupby(points.prompt_id.values):
+        of_problem = meta[(meta.prompt_id == problem) & (meta.cat >= 0)]
+        anchor_rows = np.flatnonzero(states['akeys_p'] == problem)
+        anchor_of = {int(states['akeys_g'][row]): int(row) for row in anchor_rows}
+        category_of = dict(zip(of_problem.g.astype(int), of_problem.cat.astype(int)))
+        category_of = {g: c for g, c in category_of.items() if g in anchor_of}
+        rows_of = {g: [r for r in index.values if tries_N[r] == g and state_N[r] >= 0] for g in category_of}
+        for i, j in combinations(sorted(category_of), 2):
+            bank = [g for g in category_of if g not in (i, j)]
+            answers = {category_of[g] for g in bank}
+            if category_of[i] == category_of[j] or len(bank) < 2 or not ({category_of[i], category_of[j]} & answers):
+                continue
+            context = (points_ND, anchors_AD, rows_of, t_N, gap_N, category_of, anchor_of, tries_N, q_Q, handle)
+            for test, label, right in pair_outcomes((i, j), bank, context):
+                out.setdefault((test, label), {}).setdefault(problem, []).append(float(right))
+    return out
+
+
+def summary(per_problem, rng):
+    share_P = np.array([np.mean(values) for values in per_problem.values()])
+    boot_R = share_P[rng.integers(len(share_P), size=(2000, len(share_P)))].mean(1)
+    return {'right': round(float(share_P.mean()), 3), 'ci95': [round(float(np.percentile(boot_R, q)), 3) for q in (2.5, 97.5)],
+            'problems': len(share_P), 'pairs': int(sum(len(values) for values in per_problem.values()))}
+
+
+def main():
+    out_json, specs = Path(sys.argv[1]), [arg.partition('=') for arg in sys.argv[2:]]
+    points, meta = score_points('old')
+    readout0 = torch.load(A_ROOT / 'adapter/v2/readout0.pt', weights_only=False)
+    report = {}
+    for name, _, source in specs:
+        states, mode, q_Q, handle = open_read(source, readout0)
+        assert handle is None or handle.get('kind') == 'match', 'the direction handle is not read here'
+        outcomes = read_outcomes(points, meta, states, mode, q_Q, readout0, handle)
+        rng = np.random.default_rng(0)
+        report[name] = {f'{test} | {label}': summary(outcomes[test, label], rng)
+                        for test in TESTS for label in BINS if (test, label) in outcomes}
+        for test in TESTS:
+            cells = [f"{label} {row['right']} {row['ci95']} ({row['problems']} problems, {row['pairs']} pairs)"
+                     for label in BINS if (row := report[name].get(f'{test} | {label}'))]
+            print(f'{name} | {test}: ' + ' | '.join(cells), flush=True)
+    out_json.write_text(json.dumps(report, indent=1))
+
+
+if __name__ == '__main__':
+    main()

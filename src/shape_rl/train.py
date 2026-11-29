@@ -1,3 +1,7 @@
+"""Train a policy with the configured rewards and advantage estimator, resuming from the newest complete checkpoint.
+
+Usage: python -m shape_rl.train ablation=NAME [Hydra overrides]"""
+
 import json
 from pathlib import Path
 
@@ -14,14 +18,14 @@ from shape_rl.trainer import ShapeTrainer, last_complete_checkpoint
 
 
 def grpo_kwargs(cfg) -> dict:
-    """GRPOConfig kwargs as plain containers (GRPOConfig serializes them to JSON). Later sources win:
-    model.trl (vLLM sizing) < train < objective.trl."""
+    """Resolve options for JSON serialization. Precedence from highest to lowest is objective, training, then model."""
     c = lambda x: OmegaConf.to_container(x, resolve=True) if x is not None else {}
     return {**c(cfg.model.get("trl")), **c(cfg.train), **c(cfg.objective.trl)}
 
 
 def train_dataset(cfg, reader=None):
-    """Train prompts whose chat-templated length is <= max_prompt_len tokens (the rule of rollout.py)."""
+    """Filter by chat-formatted prompt length and, when configured, exclude prompts used to train the answer
+    predictor."""
     reader = reader or data.pilot_reader(cfg)
     if reader:
         train, _ = data.pilot_datasets(cfg, reader)
@@ -57,7 +61,7 @@ def run(cfg):
             temp.replace(config_path)
     state.wait_for_everyone()
     if ckpt and cfg.budget.max_flops and json.loads((Path(ckpt) / "flops.json").read_text())["flops"] >= cfg.budget.max_flops:
-        print(f"[train] {ckpt} already reached budget.max_flops; nothing to train", flush=True)  # preempted after the last save
+        print(f"[train] {ckpt} already reached budget.max_flops; nothing to train", flush=True)
         return None
 
     args = GRPOConfig(output_dir=str(out), run_name=f"{cfg.exp}/{cfg.ablation}", report_to="none", seed=cfg.seed, **grpo_kwargs(cfg))

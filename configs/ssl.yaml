@@ -1,10 +1,10 @@
-# Trains and evaluates one estimator (configs/estimator/<name>.yaml) on one counterfactual dataset (shape_rl.ssl).
+# Fit and evaluate a prefix success predictor from saved states and sampled continuation outcomes.
 defaults:
   - base
   - estimator: b2
   - _self_
 
 ssl:
-  data: cf-data/full  # dataset dir <exp>/<ablation> under output_root (index.parquet + states/)
+  data: cf-data/full  # Dataset directory under output_root, containing the branch index and state tensors.
   seeds: [0, 1, 2]
-  ceiling_boot: 100  # prompt resamples for the 95 % intervals of the noise ceilings
+  ceiling_boot: 100  # Resample whole prompts for 95% intervals on noise ceilings.

@@ -1,19 +1,18 @@
-# Counterfactual rollouts (shape_rl.rollout). Response cap: model.max_new_tokens.
-num_prompts: 1000      # seeded draw from the train pool, before the 0 < pass rate < 1 filter
-offset: 0              # skip the first `offset` prompts of the seeded draw (for example a pilot's)
-branch: true           # false: stage A only (samples and grades, no continuations)
-samples: 8             # traces per prompt for the pass-rate filter
-temperature: 1.0       # policy sampling (= train.temperature)
-max_correct: 2         # traces branched per prompt
+num_prompts: 1000      # Draw before filtering for prompts with both correct and incorrect finished responses.
+offset: 0              # Skip this many prompts after the seeded shuffle.
+branch: true           # Disable to sample and grade responses without branching.
+samples: 8             # Responses per prompt for estimating its success rate.
+temperature: 1.0
+max_correct: 2         # Maximum correct responses to branch from per prompt.
 max_incorrect: 2
-n_entropy: 8           # branch points per trace from its top-20% entropy positions
-n_random: 8            # control branch points per trace, uniform over the rest
+n_entropy: 8           # Sample positions at or above the entropy quantile.
+n_random: 8            # Sample uniformly from remaining eligible positions.
 entropy_quantile: 0.8
-top_logprobs: 20       # K: entropy estimate and alternatives a'
-n_alt: 2               # k next most likely tokens a'
-M: 8                   # continuations per (state, action)
-chunk_prompts: 8       # kept prompts per resumable chunk
-split: [70, 15, 15]    # train/val/test % by hashed prompt_id
+top_logprobs: 20       # Use the highest-probability tokens to bound entropy and choose alternatives.
+n_alt: 2               # Number of alternatives to the sampled token at each branch point.
+M: 8                   # Continuations before the token and after each candidate token.
+chunk_prompts: 8       # Eligible prompts per resumable chunk.
+split: [70, 15, 15]    # Train, validation and test percentages assigned by prompt hash.
 max_prompt_len: 1024
 gpu_memory_utilization: 0.85
 prefix_caching: true

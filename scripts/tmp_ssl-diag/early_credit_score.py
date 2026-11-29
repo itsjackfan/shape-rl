@@ -1,19 +1,28 @@
-"""Rank early credit within a fixed try. P problems, R resamples, S stretches.
+"""Score early credit within a try, one sampled response per problem. For an eligible span [a,b), measured credit is
+V(b) - V(a). V(t) is the fraction of continuations from prefix t whose first nonempty box is correct under the
+remaining token budget. Compute the same difference for each reader, which supplies one value per prefix.
 
-The stretch target is p(success|prefix_b) - p(success|prefix_a), with first-box
-success under the remaining generation budget. The primary estimand is the
-stretch-weighted mean within-try Spearman rank against Monte Carlo changes,
-for tries with >=3 early stretches and varying measured changes. Constant
-predictions score zero. Ties use average ranks. Equal-problem weighting is an
-option. The bootstrap resamples all selected problems, including zero coverage.
-Reader changes are rounded to 12 significant digits before pair orders and
-ranks, with an absolute tie tolerance of 1e-12 (both configurable). Squared errors retain the unrounded changes.
+Three or more spans give a within-try Spearman correlation with average ranks for ties. Constant predicted changes
+score zero when measured changes vary. Constant measured changes have no rank. With two spans, a reader tie earns
+half a hit and a measured tie is undefined. With one span, use squared error in the probability change. For ranks
+and orders, round reader changes to 12 significant digits and group within absolute tolerance 1e-12 by default.
+Squared error uses unrounded changes. The length yardstick uses V(t)=t and has no probability-scale squared error.
 
-Two-stretch tries report pair-order accuracy, with prediction ties scoring 0.5
-and measured ties undefined. One-stretch tries report squared change error.
-These auxiliary statistics stay separate from rank. Split-half agreement ranks
-half A against half B and requires both halves to vary for rank. The statistic
-measures finite-draw agreement with underlying probability changes.
+Each statistic averages over its own eligible tries, weighted by span count or equally with --weighting problems.
+The paired 95% interval uses percentile resampling of all selected problems, including those with zero coverage.
+Omit resamples with zero scoring weight. An interval requires at least two contributing problems. The split-half
+yardstick compares disjoint draw halves and requires variation in both for a rank. It uses all measured spans.
+Reader comparisons use only tries with finite values from every reader at every measured endpoint of the cell.
+
+Supply --values NAME=TABLE once per reader. Each CSV or Parquet row needs prompt_id, try_index, token_hash, t and
+value. Each prefix identity must be unique. The JSON cells report main spans, adjoining nonoverlapping pairs,
+and matched paragraph and line ends when available. Each cell includes coverage, reader scores, split-half
+agreement and paired reader differences. --coverage-only reports geometry and restart checks. --restart-checks-only
+compares empty-prefix success with saved tries and each try's outcome with success at measured depths.
+
+P problems, R resamples, S spans.
+
+Usage: python scripts/tmp_ssl-diag/early_credit_score.py --dataset DIR --output JSON [--values NAME=TABLE ...]
 """
 import argparse
 import gzip
@@ -38,6 +47,10 @@ def identity(record, t):
 
 
 def _edges(record, cfg, mode, paired):
+    """Keep spans ending by the early cutoff. Matched controls share a start, and both ends must qualify.
+    Their ends may differ by at most control_tolerance times the main width. For paired spans, join successive
+    disjoint pairs only when the first end equals the second start.
+    """
     limit = early_limit(record, cfg)
     if limit is None:
         raise ValueError("Box paragraph guard needs box_paragraph_start in the record")
@@ -56,6 +69,9 @@ def _edges(record, cfg, mode, paired):
 
 
 def _statistic(pred, target):
+    """Use squared error for one span, order accuracy for two, and rank correlation for three or more.
+    A tied prediction gets half credit for pair order and zero correlation against varying measured changes.
+    """
     n = len(target)
     if n == 1:
         return "single_mse", float((pred[0] - target[0]) ** 2)
@@ -88,7 +104,7 @@ def _summary(terms, draws):
 
 
 def _reader_order(changes, cfg):
-    """Group sorted, relatively rounded changes within atol of each group's smallest value."""
+    """Round to significant digits, then tie changes within the absolute tolerance of the smallest in each group."""
     rounded = np.array([float(format(value, f'.{cfg["reader_tie_digits"]}g')) for value in changes])
     anchor = None
     for index in np.argsort(rounded):
@@ -160,7 +176,7 @@ def _point_labels(records):
 
 
 def _cell(records, edges, values, labels, draws, cfg):
-    # Drop the whole try when a reader lacks an endpoint, preserving its category.
+    # Use the same complete responses for all predictors so missing endpoints cannot change the comparison.
     common, measured_edges = [], []
     missing = 0
     for record, spans in zip(records, edges):
@@ -346,11 +362,8 @@ def _descriptive(records, cfg):
 
 
 def score(records, values=None, config=None, coverage_only=False, restart_checks_only=False):
-    """Score records and reader tables keyed by (prompt_id, try_index, token_hash, t).
-
-    Defaults are provisional recommendations. The length baseline uses value=t,
-    so its changes are stretch lengths. Its single-stretch squared error is
-    undefined because the baseline has no probability scale.
+    """Score predicted values keyed by (prompt_id, try_index, token_hash, t) against measured changes.
+    Weight within-response correlations by eligible span count unless equal problem weights are requested.
     """
     cfg = DEFAULTS | (config or {})
     if cfg["early_rule"] not in {"fraction", "pre_answer", "pre_box"} or not 0 < cfg["early_fraction"] <= 1:

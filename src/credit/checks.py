@@ -1,4 +1,19 @@
-"""GPU diagnostics. N: positions, D: hidden width, P: flattened parameters."""
+"""Check adapter gradients and measure runtime, peak memory and precision on sampled responses.
+The cue adapter acts on an appended answer prompt and the stream adapter acts on the response text.
+
+Usage: python -m credit.checks {gradcheck,profile,memory,precision} CACHE OUT --readout0 READOUT [options]
+gradcheck compares two ways to differentiate the same loss. One replays chunks in reverse. The other rebuilds
+one prefix graph per cue. The JSON gives norms, cosine and ||g_replay - g_reference|| / ||g_reference|| for each
+parameter group. Repeat noise uses a second pass of the same method as the reference. The .pt file holds both
+sets of flattened gradients. --check-pick indexes eligible problems by increasing response token count.
+--check-chunked rebuilds reference prefixes in 256-token chunks. --check-long instead saves gradients of weighted
+cue states at cuts of 2,048 and 4,096 tokens, using the same try for both cuts.
+
+profile reports synchronized seconds and peak allocated GPU memory at four quantiles of problem size after warm-up.
+memory records GPU and process memory peaks in GiB for selected problems. precision saves gradients by problem and
+parameter group for comparison across arithmetic settings. --check-fp32 selects float32 in place of bfloat16.
+N positions, D hidden width, P flattened parameters.
+"""
 import argparse
 import json
 import math
@@ -33,11 +48,9 @@ def _clear(groups):
 
 def chunk_gradients(encoder, prompt, response, length, weights_ND, *, reference=False,
                     chunked=True, stream_prompt=True, stream_cue=False):
-    """Return cue and stream gradients for explicit proxy weights at 256-token boundaries and end.
-
-    Two weight rows mean a cue at 256 and at end. Longer weights cover every boundary.
-    Both paths use the same weights; the caller owns random-number generation.
-    """
+    """Return adapter gradients of a weighted sum of cue states. Two weight rows select token 256 and the end.
+    With more rows, supply one per interior 256-token boundary and one for the end. Both paths use the supplied
+    weights. The result maps cue and stream to flattened float64 gradients in encoder parameter order."""
     groups = {name: encoder.params(name) for name in ('cue', 'stream')}
     _clear(groups)
     assert len(response) >= length > 256
@@ -117,7 +130,7 @@ def _tag(args):
 
 
 def _write(args, name, value):
-    """JSON for .json names, torch.save otherwise; only after every fast kernel used the fixed table."""
+    """Verify the kernel settings before saving measurements as JSON or gradient tensors with torch.save."""
     kernels.verify()
     path = Path(args.out)
     path.mkdir(parents=True, exist_ok=True)
@@ -189,7 +202,7 @@ def mode_gradcheck(args):
     for passage in passes:
         record, seconds, _ = diag.run(passage, code)
         first = diag.gradients()
-        memory = torch.cuda.max_memory_allocated() / 2**30  # the peak includes collecting the gradients
+        memory = torch.cuda.max_memory_allocated() / 2**30  # Peak memory includes the copy of the gradients.
         diag.run(passage, code)
         measurements.append((first, diag.gradients(), float(np.mean([x[2] for x in record.records])), seconds, memory))
     two, two_repeat, loss_a, sec_a, mem_a = measurements[0]
@@ -284,7 +297,7 @@ def mode_precision(args):
     passage = diag.pass_for(diag.load_text(picks))
     output = {}
     for code in picks:
-        start = time.time()  # the time includes moving the gradients to the host
+        start = time.time()  # Elapsed time includes the gradient transfer to the host.
         diag.run(passage, code)
         output[str(diag.prompt_for(code))] = diag.gradients(cpu=True)
         longest = int(data.meta.T1.values[diag.rows(code)].max())

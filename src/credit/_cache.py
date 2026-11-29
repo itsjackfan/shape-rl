@@ -1,4 +1,7 @@
-"""Functional branch caches. B: batch, H: heads, L: tokens, D: head width."""
+"""Branch a decoder cache at earlier token positions by saving recurrent states and reusing attention keys and values.
+
+B batch size, H attention heads, L tokens, D head width.
+"""
 import copy
 
 import torch
@@ -43,6 +46,8 @@ def keep(value, offload=True):
 
 
 def snapshot(cache, offload=False):
+    """Save one entry per layer. Copy the convolution and recurrent tensors for a linear attention layer.
+    For full attention, keep only the prefix length. Its keys and values remain a prefix of the final cache."""
     return [('lin', {k: keep(v, offload) for k, v in layer.conv_states.items()},
              {k: keep(v, offload) for k, v in layer.recurrent_states.items()})
             if isinstance(layer, LinearAttentionLayer) else ('att', int(layer.keys.shape[-2]))
@@ -59,6 +64,7 @@ def _copy_layer(layer):
 
 
 def rebuild(final, snap, dev=None, leaves=None):
+    """Restore a snapshot using slices of the final attention cache. If requested, collect recurrent gradient leaves."""
     layers = []
     for k, (layer, saved) in enumerate(zip(final.layers, snap)):
         result = _copy_layer(layer)
@@ -78,6 +84,7 @@ def rebuild(final, snap, dev=None, leaves=None):
 
 
 def batch(items, dev, leaves=None):
+    """Left-pad attention caches for a batch of branches. Return the cache, original lengths and padded length."""
     template = items[0][0]
     att = next(k for k, layer in enumerate(template.layers) if isinstance(layer, DynamicLayer))
     lengths = [int(f.layers[att].keys.shape[-2]) if s is None else s[att][1] for f, s in items]
@@ -111,6 +118,7 @@ def batch(items, dev, leaves=None):
 
 
 def leafify(final):
+    """Detach the final cache for backpropagation and return float32 buffers that accumulate attention gradients."""
     buffers = {}
     for k, layer in enumerate(final.layers):
         if isinstance(layer, LinearAttentionLayer):

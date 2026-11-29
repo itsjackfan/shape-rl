@@ -1,3 +1,8 @@
+"""Evaluate a policy or checkpoint on benchmarks or by grading the first nonempty boxed answer of each sampled response.
+Save scores in the run's evaluation directory.
+
+Usage: python -m shape_rl.evaluate ablation=NAME [ckpt=CHECKPOINT] [Hydra overrides]"""
+
 import json
 import shutil
 from pathlib import Path
@@ -35,7 +40,8 @@ def policy_path(cfg, run):
 
 
 def ckpt_progress(cfg) -> dict:
-    """test/step and test/flops of the evaluated checkpoint (flops.json, written by ShapeTrainer); 0 for the base model."""
+    """Report zero training steps and FLOPs for the base model. A checkpoint without compute metadata has unknown
+    FLOPs."""
     if not cfg.ckpt:
         return {"test/step": 0, "test/flops": 0.0}
     f = paths.run_dir(cfg) / cfg.ckpt / "flops.json"
@@ -46,8 +52,7 @@ def ckpt_progress(cfg) -> dict:
 
 
 def prune_checkpoints(run):
-    """Disk policy: delete each evaluated checkpoint (eval/<ckpt>/results.json exists), except the newest complete one,
-    from which a requeued train job resumes."""
+    """Delete checkpoints with saved evaluation results, keeping the newest complete checkpoint for resumption."""
     keep = last_complete_checkpoint(run)
     for d in run.glob("checkpoint-*"):
         if str(d) != keep and (run / "eval" / d.name / "results.json").exists():
@@ -55,6 +60,10 @@ def prune_checkpoints(run):
 
 
 def first_box_eval(cfg, pretrained, out, rows):
+    """Average first-box success over draws within each prompt, then equally over prompts.
+    outcomes.jsonl keeps each prompt's group, reference, seed and draws. Per draw, length counts all generated
+    tokens, box_start points to the first nonempty box and loss_length is its exclusive token end. Without a box,
+    both offsets equal length and success is zero. stopped distinguishes a stop from a token-limit finish."""
     from transformers import AutoTokenizer
 
     from shape_rl.data import chat_prompt_ids
@@ -92,7 +101,6 @@ def first_box_eval(cfg, pretrained, out, rows):
 
 
 def run(cfg):
-    """Evaluate model.path (or <run_dir>/<ckpt>) with lm-eval; logs test/* into the ablation's eval run."""
     paths.guard(cfg)
     run_dir = paths.run_dir(cfg)
     directory = eval_dir(cfg)
@@ -124,7 +132,8 @@ def run(cfg):
     logger = WandbLogger(cfg, paths.run_dir(cfg), job="eval")
     logger.log({**metrics, **ckpt_progress(cfg)})
     logger.finish()
-    (out / "results.json").write_text(json.dumps(results, indent=2, default=str))  # last: marks the eval complete
+    # This file marks the evaluation complete.
+    (out / "results.json").write_text(json.dumps(results, indent=2, default=str))
     if cfg.ckpt and cfg.eval.delete_evaluated:
         prune_checkpoints(paths.run_dir(cfg))
     return metrics

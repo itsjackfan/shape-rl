@@ -1,4 +1,4 @@
-# lm-eval 0.4.13 minerva_math500 (HuggingFaceH4/MATH-500, 4-shot "Problem:/Solution:" prompts) without its antlr4 4.11 check.
+# Generate math solutions from worked examples and score both the parsed solution and the last boxed answer.
 task: shape_math500
 dataset_path: HuggingFaceH4/MATH-500
 dataset_name: default

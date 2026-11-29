@@ -1,14 +1,15 @@
-"""Measure capped first-box success at saved prefixes of one seeded try.
+"""Measure first-box success at prefixes of one try, a sampled response to a problem. Offset t counts response tokens
+and excludes the next token. Draw from prompt_ids + token_ids[:t] with cap - t tokens left. Grade the first nonempty
+box in the combined prefix and suffix. A correct box counts even at the length cap. A missing box scores zero.
 
-Token offsets are exclusive completion-token lengths. Each draw samples from
-prompt + completion[:t], with cap - t tokens left. Success means that the first
-nonempty boxed answer anywhere in prefix + suffix matches the gold answer.
-A length-capped draw without such an answer has outcome zero. Draw indices
-[0, C/2) and [C/2, C) define fixed, disjoint continuation halves.
-The selected token IDs and every sibling try are stored once per problem so
-reader reference banks can be rebuilt after source shards are removed. Sibling
-keys are decimal try indices. Only the selected try receives measurements.
-The token hash is SHA-256 of compact JSON [prompt_ids, selected_token_ids].
+Each record stores the selected token_ids and all peers in sibling_token_ids, keyed by decimal try index, so a
+reader can rebuild its reference bank. token_hash is the SHA-256 of compact JSON [prompt_ids, token_ids].
+prefixes contains one point per distinct offset. Its draws have index, half, seed, binary outcome, generated
+suffix length in tokens, finish reason and first-box contents. For C even draws, indices [0, C/2) form half 0
+and [C/2, C) form half 1. The seed depends on draw identity, so engine batching preserves the split.
+
+stretches stores the main span start and end and the optional line-control end. measured and line_measured
+tell whether both endpoints have sampling requests. A shared endpoint uses the same draws in every span.
 """
 import fcntl
 import gzip
@@ -59,11 +60,10 @@ def _answer_positions(tokenizer, tokens, stops):
 
 
 def plan(row, tokenizer, stops, config):
-    """Select without outcomes and retain every complete pre-box boundary.
-
-    The line control starts at each main stretch's start. Its first admissible
-    line end is obtained from a full-try scan, which preserves display state.
-    Unboxed tries retain all complete boundaries and explicit missing anchors.
+    """Choose a try independently of grade. Keep complete boundaries through box onset and below the token cap.
+    Unboxed tries keep all such boundaries and have missing answer offsets. For a line control, keep the main start
+    and take the first eligible line end at least target tokens later. Scan the full try so a display that begins
+    before the span still suppresses line boundaries inside it.
     """
     validate_rule(config["rule"], config["target"], config["window"])
     if config["draws"] < 2 or config["draws"] % 2:
@@ -122,7 +122,7 @@ def plan(row, tokenizer, stops, config):
 
 
 class _Problem:
-    """Hold all unpublished draws for a single locked problem in memory."""
+    """Hold pending draws for one problem under an exclusive file lock until the record is complete."""
 
     def __init__(self, row, tokenizer, stops, config, records_dir, lock_scope):
         record = plan(row, tokenizer, stops, config)
@@ -140,7 +140,7 @@ class _Problem:
             if previous["complete"]:
                 record = previous
         if not record["complete"]:
-            # One byte per admission survives a killed worker. The lock serializes appenders.
+            # Append one byte per attempt so retries can count attempts across process exits.
             lock.write(b"+")
             lock.flush()
             print(json.dumps(dict(prompt_id=pid, attempt=lock.tell())), flush=True)
@@ -152,7 +152,7 @@ class _Problem:
         self._pending = {}
 
     def start(self, engine, publish):
-        """Return a ready record immediately, or submit draws and wait for collection."""
+        """Return the completed record or submit its draws and return None while any are pending."""
         record = self._record
         if record["complete"]:
             return record
@@ -201,13 +201,14 @@ class _Problem:
 
 
 def measure(rows, *, tokenizer, stops, engine, config, records_dir, publish, problems_in_flight):
-    """Fill free problem slots between engine steps. Only complete records survive a restart."""
+    """Yield complete records as draws finish, releasing each problem's lock after publication.
+    A restart reuses a matching complete record. Unpublished draws repeat with the same seeds.
+    """
     if problems_in_flight < 1:
         raise ValueError("problems_in_flight must be positive")
     rows = iter(rows)
     active = {}
     with ExitStack() as locks:
-        # Each slot owns one reusable lock scope, also released on interruption.
         free = [locks.enter_context(ExitStack()) for _ in range(problems_in_flight)]
         while True:
             while free and (row := next(rows, None)) is not None:
@@ -234,7 +235,7 @@ def measure(rows, *, tokenizer, stops, engine, config, records_dir, publish, pro
 
 
 class ContinuationEngine:
-    """A shared one-GPU corpus engine. Every request owns its sampling seed."""
+    """Share one GPU engine across requests while preserving each draw’s sampling seed."""
 
     def __init__(self, generation_config, stops):
         self._config = generation_config

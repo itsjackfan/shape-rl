@@ -1,4 +1,4 @@
-# Zero advantage: policy-gradient signal is off. Sanity baseline for the training loop.
+# Zero advantage removes the policy-gradient contribution to the update.
 defaults: [_base, _self_]
 estimator:
   _target_: shape_rl.advantage.ZeroAdvantage

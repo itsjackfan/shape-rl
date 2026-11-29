@@ -1,9 +1,8 @@
-"""Single WandB interface. Every metric goes through here so keys are identical across experiments.
-
-Namespaces: train/* (loss, reward, mean_score, <suite>/mean_score), test/* (same, held-out + lm-eval),
-optim/* (lr, grad_norm), progress/* (step, epoch, num_tokens, flops), perf/* (tokens_per_sec, steps_per_sec),
-policy/* (everything else TRL logs, plus ablation-specific metrics). Eval runs log test/* against test/flops (compute matching).
-"""
+"""Log training progress, throughput and held-out scores to Weights & Biases.
+The train/* and test/* keys hold reward, loss and task scores. optim/* holds learning rate and gradient statistics.
+progress/* tracks optimizer steps, epochs, tokens and training FLOPs. perf/* measures throughput between log calls.
+Other trainer metrics use policy/* during training and test/policy/* during evaluation.
+Evaluation uses its own resumable run and plots scores against training FLOPs by default."""
 import time
 from collections import defaultdict
 
@@ -19,7 +18,7 @@ SCORE = ("loss", "reward", "reward_std", "mean_score")
 def rename(key: str) -> str:
     if key in FIXED:
         return FIXED[key]
-    if key.startswith("optim/"):  # per-layer optimizer diagnostics (shape_rl.diagnostics)
+    if key.startswith("optim/"):
         return key
     split = "test" if key.startswith("eval_") else "train"
     key = key.removeprefix("eval_")
@@ -29,7 +28,7 @@ def rename(key: str) -> str:
 
 
 def eval_metrics(results: dict, benches: dict) -> dict:
-    """lm-eval results -> test/<suite>/<bench>, test/<suite>/mean_score, test/mean_score."""
+    """Average benchmarks equally within each suite, then average the suite means with equal weight."""
     m, by_suite = {}, defaultdict(list)
     for name, b in benches.items():
         score = results[b["task"]][b["metric"]]
@@ -42,8 +41,7 @@ def eval_metrics(results: dict, benches: dict) -> dict:
 
 
 class WandbLogger(TrainerCallback):
-    """job "train": run <exp>/<ablation>; job "eval": a second run <exp>/<ablation>/eval in the same group, so that an eval
-    never writes into a training run that is still open. Each resumes its own id (requeue, later checkpoints)."""
+    """Persist a separate run ID for training and evaluation so both can resume and log concurrently."""
 
     def __init__(self, cfg, run_dir, job="train"):
         id_file = run_dir / ("wandb_id" if job == "train" else "wandb_id_eval")
@@ -54,7 +52,7 @@ class WandbLogger(TrainerCallback):
                               config=OmegaConf.to_container(cfg, resolve=True))
         self.run.define_metric("test/*", step_metric=cfg.wandb.get("eval_step_metric", "test/flops"))
         id_file.write_text(self.run.id)
-        self.last = None  # (time, step, num_tokens)
+        self.last = None
 
     def log(self, metrics: dict):
         self.run.log(metrics)

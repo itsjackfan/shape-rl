@@ -1,9 +1,9 @@
-# Encodes the rollout dataset of the same <exp>/<ablation> (shape_rl.encode).
+# Save the hidden states before and after candidate tokens in the selected rollout dataset.
 defaults:
   - base
   - model: qwen3.5-4b
   - encode: default
   - _self_
 
-shard: 0  # unused: jobs share chunks through claim files (launch.py --shards N submits N jobs)
+shard: 0  # Workers claim available chunks regardless of shard index.
 num_shards: 1

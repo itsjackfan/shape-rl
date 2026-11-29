@@ -1,3 +1,5 @@
+"""Provide temporary training configurations and a tokenizer for tests with explicit token boundaries."""
+
 from pathlib import Path
 
 import pytest
@@ -8,7 +10,7 @@ CONFIGS = str(Path(__file__).parents[1] / "configs")
 
 @pytest.fixture
 def cfg_factory(tmp_path, monkeypatch):
-    """Compose a config with outputs + run log redirected to tmp_path and wandb disabled."""
+    """Return a config factory that writes outputs under tmp_path and disables remote tracking."""
     monkeypatch.setenv("WANDB_MODE", "disabled")
 
     def make(name="train", overrides=(), logged=True):
@@ -25,7 +27,7 @@ def cfg_factory(tmp_path, monkeypatch):
 
 @pytest.fixture
 def byte_tokens():
-    """Build real ByteLevel token IDs for hand-written ASCII pieces."""
+    """Return a factory that maps each distinct ASCII piece to one byte-level token and preserves whitespace."""
     from tokenizers import Tokenizer, decoders, models
     from transformers import PreTrainedTokenizerFast
 

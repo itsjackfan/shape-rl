@@ -1,5 +1,6 @@
 defaults: [_head, _self_]
-# B3: MLP value head on frozen h, regressed on the MC success rates of V and Q states (the learned critic).
+# Fit a one-hidden-layer value readout on standardized frozen states before and after candidate tokens.
+# Each state targets its finished draws' success rate and has weight equal to their count.
 kind: mlp
 hidden: 512
 head: {lr: 1.0e-3}

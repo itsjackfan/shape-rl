@@ -1,6 +1,6 @@
 # @package _global_
 defaults: [train, _self_]
-prompts_per_update: 15  # 60 tries per rank on two GPUs; tries 56 through 63 share one prompt.
+prompts_per_update: 15  # On two processes with eight responses per prompt, one prompt group spans both processes.
 diag:
   reader_smoke: true
 train:

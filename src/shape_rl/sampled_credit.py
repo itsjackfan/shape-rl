@@ -1,20 +1,19 @@
-"""Sampled credit mathematics. n local tries, T completion tokens, S stretches, P prompt groups, G tries per group.
+"""A try is a sampled response. A span runs between two scored prefix lengths. Its credit is the change in value,
+the estimated chance of success, between those prefixes. Compare values from disjoint draws at each prefix.
 
-Values map prefix lengths to success shares. Masks include the first complete box.
-Split halves contain disjoint continuation draws at each sampled prefix, n / 2 draws each.
-"""
+n local tries, T completion tokens, S spans, P distinct prompts, G tries per group, K summary statistics."""
 from itertools import pairwise
 
 import torch
 
 
 def td_coefficients(plain_n, std_n, mask_nT, boxes, values, rewards_n, means_n, weight):
-    """Replay TD at each stretch, interpolated with plain credit by weight.
-
-    Every token receives the full success increment divided by group sample
-    standard deviation plus 1e-4. Flat groups receive zero, as in trace_rows.
-    The initial value is the group mean. The final value is the try's reward.
-    """
+    """Mix the original advantage with each span's value change divided by (group reward standard deviation + 1e-4).
+    Each token gets the full scaled change, starting from the group mean and ending at the observed reward.
+    The final span includes the first box through its exclusive end. A constant-reward group gets zero span credit.
+    Return the mixed advantage, its difference from the masked original and a support mask. At zero weight, return
+    the masked original, zero correction and an all-false mask. Otherwise the mask marks valid tokens between two
+    sampled prefixes. The initial mean and final reward do not count as sampled endpoints."""
     plain_nT = plain_n[:, None] * mask_nT
     support_nT = torch.zeros_like(mask_nT, dtype=torch.bool)
     if weight == 0:
@@ -27,6 +26,7 @@ def td_coefficients(plain_n, std_n, mask_nT, boxes, values, rewards_n, means_n, 
         for stop in sorted(row):
             if 0 < stop < start:
                 td_nT[i, begin:stop] = (row[stop] - before) * scale_n[i]
+                # Only interior spans have sampled values at both ends.
                 support_nT[i, begin:stop] = begin > 0
                 begin, before = stop, row[stop]
         td_nT[i, begin:end] = (rewards_n[i] - before) * scale_n[i]
@@ -48,15 +48,14 @@ def _ranks(x_S):
 
 
 def split_half(halves, boxes, keep_n, gather=lambda x: x):
-    """Within-try Spearman and pooled Pearson between the halves, on sampled-to-sampled increments of kept tries.
-
-    Each half holds n / 2 draws, so at n = 4 two draws face two. pearson_full_n projects the pooled correlation
-    to the n-draw mean that the credit uses (Spearman-Brown, 2r / (1 + r)).
-    Early stretches end more than 1,024 tokens before the first box starts.
-    Late stretches end within 1,024 tokens. Tries without a box use their end.
-    Two or more increments qualify a try. Undefined correlations are excluded
-    from the mean. Zero-increment shares describe each half's discreteness.
-    """
+    """Compare value changes from disjoint draws using within-try rank correlation and pooled linear correlation.
+    Use only spans between two sampled prefixes in a kept try. An early span ends more than 1,024 tokens before
+    the first box starts, or before the try ends if it has no box. All other eligible spans are late.
+    Compute Spearman within each try using average ranks for ties. A try needs at least two spans per subset.
+    A constant half has undefined correlation. Average only defined correlations, weighting each try equally.
+    Pool spans for Pearson correlation within each distance band. For pooled r, report the Spearman–Brown
+    extrapolation 2r / (1 + r). Its interpretation as full-draw reliability assumes two comparable halves with
+    independent errors of equal variance. Each zero-increment share counts unchanged values in its own half."""
     sums = torch.zeros(3, 11, dtype=torch.float64, device=keep_n.device)
     kept = [(a, b, box) for a, b, box, keep in zip(*halves, boxes, keep_n.tolist()) if keep]
     for a, b, (start, _, _) in kept:
@@ -66,6 +65,7 @@ def split_half(halves, boxes, keep_n, gather=lambda x: x):
             dtype=torch.float64, device=keep_n.device,
         ).reshape(-1, 2)
         early_S = torch.tensor([start - end > 1024 for _, end in spans], dtype=torch.bool, device=keep_n.device)
+
         for cell, selected_S in enumerate((early_S, ~early_S, torch.ones_like(early_S))):
             x_S, y_S = changes_S2[selected_S].unbind(1)
             if len(x_S) >= 2:
@@ -74,11 +74,14 @@ def split_half(halves, boxes, keep_n, gather=lambda x: x):
                 if rank.isfinite():
                     sums[cell, 6] += rank
                     sums[cell, 7] += 1
-            if cell == 2:  # The all-increment cell measures within-try ranking only.
+
+            if cell == 2:  # Only within-try ranking uses the union of early and late spans.
                 continue
             sums[cell, :6] += torch.stack((
-                x_S.new_tensor(len(x_S)), x_S.sum(), y_S.sum(),
-                x_S.square().sum(), y_S.square().sum(), (x_S * y_S).sum(),
+                x_S.new_tensor(len(x_S)),
+                x_S.sum(), y_S.sum(),
+                x_S.square().sum(), y_S.square().sum(),
+                (x_S * y_S).sum(),
             ))
             sums[cell, 9:] += torch.stack(((x_S == 0).sum(), (y_S == 0).sum()))
 
@@ -105,7 +108,7 @@ def split_half(halves, boxes, keep_n, gather=lambda x: x):
 
 
 def _cluster_mean_error(totals_PK, count_P):
-    """Equal weight per eligible try, with one cluster per distinct prompt identity."""
+    """Return means and cluster-robust standard errors. Weight each try equally and cluster by distinct prompt."""
     count = count_P.sum()
     used = (count_P > 0).sum()
     mean_K = totals_PK.sum(0) / count
@@ -114,7 +117,10 @@ def _cluster_mean_error(totals_PK, count_P):
 
 
 def calibration_metrics(rows):
-    """Pool ranks before clustering, including prompts that occur in more than one generation group."""
+    """Compare the trainer reward, the original response graded again, and mean success of its sampled continuations.
+    mean is the average trainer reward minus the mean restart score for that try. The other two differences
+    split it into the change from grading the original again and the change from restarting at its prefix.
+    Pool tries from all processes by prompt when computing standard errors."""
     groups = {}
     mismatches = 0
     unknown_finishes = 0
@@ -139,11 +145,12 @@ def calibration_metrics(rows):
 
 
 def sampled_metrics(adv_nT, plain_n, mask_nT, support_nT, boxes, try_weights_n, gather=lambda x: x):
-    """Global coefficient moments and credit mass before and after sequence importance weights.
-
-    Loss coefficients include the GRPO division by each try's loss length.
-    Credit survival measures absolute mass on tries with nonzero importance weight.
-    """
+    """Summarize token advantages before and after sequence weighting and length normalization.
+    For a try with sequence weight w and L loss tokens, the applied coefficient is w * advantage / max(L, 1).
+    Credit shares use absolute mass. supported_share counts tokens with two sampled endpoints, while
+    credit_supported_share weights those tokens by absolute advantage. Applied mass uses the absolute loss
+    coefficients. Surviving credit counts mass on tries with nonzero w. Effective samples = (sum w)^2 / sum(w^2)
+    when the weights have nonzero squared sum."""
     mask_nT = mask_nT.to(adv_nT.dtype)
     length_n = mask_nT.sum(1).clamp(min=1)
     loss_nT = adv_nT * try_weights_n[:, None] / length_n[:, None]
@@ -152,6 +159,7 @@ def sampled_metrics(adv_nT, plain_n, mask_nT, support_nT, boxes, try_weights_n, 
     box_nT = torch.zeros_like(mask_nT)
     for i, (start, end, _) in enumerate(boxes):
         box_nT[i, start:end] = 1
+
     stats = torch.stack((
         mask_nT.sum(), (adv_nT * mask_nT).sum(), (adv_nT.square() * mask_nT).sum(),
         (loss_nT * mask_nT).sum(), (loss_nT.square() * mask_nT).sum(),
@@ -162,10 +170,12 @@ def sampled_metrics(adv_nT, plain_n, mask_nT, support_nT, boxes, try_weights_n, 
         (plain_n[:, None].square() * mask_nT).sum(),
         applied_nT.sum(), (applied_nT * support_nT).sum(),
     )).double()
+
     stats = gather(stats[None]).sum(0)
     tokens, first, second, loss_first, loss_second = stats[:5]
     mass, total_mass, supported_mass, box_mass, surviving_mass, weighted_mass = stats[5:11]
     supported, weight_sum, weight_square, plain_second, applied, applied_supported = stats[11:]
+
     metrics = {
         "coefficient_variance": float((second / tokens - (first / tokens).square()).clamp(min=0)),
         "loss_coefficient_variance": float((loss_second / tokens - (loss_first / tokens).square()).clamp(min=0)),

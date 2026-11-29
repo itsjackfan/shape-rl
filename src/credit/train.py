@@ -1,4 +1,20 @@
-"""One training loop for all credit arms. N: points, D: state width, J: tries."""
+"""Train adapters and a readout that maps hidden-state similarities to answer-category logits.
+Adapters can act on an appended answer prompt (the cue) or on the response text itself.
+
+Usage: python -m credit.train train CACHE OUT --readout0 READOUT [options]
+CACHE holds saved cue states. READOUT supplies the initial coefficients and separate standardization statistics for
+prefixes and end states. Peers are other tries for the same problem. With --refs adapted, the current adapter
+reads their end states. With --refs frozen, training uses the saved end states.
+--stream selects stream training defaults and enables the text adapter unless --no-stream is also set.
+--stream-prompt and --stream-cue control whether that adapter acts on prompt and cue tokens.
+--spr-beta sets the weight of later forecasts in the target.
+
+OUT/<tag>/checkpoint.pt holds the latest saved update. --extend resumes from this file with a changed update limit
+or learning-rate decay. best.pt keeps the earliest checkpoint with the lowest mean checking loss on observed answer
+categories after rounding to four decimals. log.json contains update and evaluation records. Each points_*.npz aligns
+adapted and adapter-off losses by cache row.
+N points, D hidden features, J tries (sampled responses per problem).
+"""
 import argparse
 import json
 import math
@@ -17,7 +33,7 @@ from .estimator import AuxPredictor, BINS, ChunkPredictor, LatentPredictor, Pass
 
 
 class TrainingStep:
-    """Own parameter order, Adam groups, reduction, and arm-specific clipping."""
+    """Average gradients across ranks, clip them jointly or by parameter group, and update the adapters and readout."""
     def __init__(self, encoder, readout, args, aux=None):
         self.readout = readout
         auxiliary = list(aux.parameters()) if aux is not None else []
@@ -39,9 +55,8 @@ class TrainingStep:
         self.group_clip = args.stream and args.clip == 'group'
 
     def set_rates(self, update, total):
-        """Every group's learning rate for this update (counted from 0): its base rate up to update decay_from, then
-        a cosine decay that reaches decay_factor times the base rate at the last update, total - 1. With decay_factor
-        1 the rates never change."""
+        """Count updates from zero. Keep each base rate through decay_from, then apply cosine decay toward
+        decay_factor times that rate at update total - 1. A factor of one keeps rates fixed. Return the cue rate."""
         start, factor = self._decay
         progress = min(max((update - start) / max(total - 1 - start, 1), 0.), 1.)
         scale = factor + (1 - factor) * 0.5 * (1 + math.cos(math.pi * progress))
@@ -120,8 +135,7 @@ class _Order:
 
     @staticmethod
     def _subset(train, fit, fraction):
-        """The problems trained on: all, or a fixed share that holds the fit-check sample. Shares are nested (a
-        smaller share is part of a larger one), and the loss normalizer stays that of the whole pool."""
+        """Return nested training subsets that all include the sample used to measure training fit."""
         if fraction >= 1:
             return train
         rest = np.random.default_rng(2718).permutation(sorted(set(train) - set(fit))).tolist()
@@ -140,12 +154,15 @@ class _Order:
         return self.train + self._samples['checking']
 
     def divisor(self, problem):
+        """For n loss points and power p, divide the summed loss by mean(n^p) * n^(1-p).
+        The mean uses the full training pool before --train-fraction selects a subset. Thus the problem's mean
+        loss receives weight n^p / mean(n^p). At p=1 each point has equal weight, at p=0 each problem does."""
         if self.power == 1:
             return self.norm
         return self.norm * self.points[problem] ** (1 - self.power)
 
     def _mix(self, groups, pass_index):
-        # Stable sorting keeps ties in original update and rank order, including repeated problems.
+        # Stable sorting preserves update and rank order for equal point counts.
         occurrences = [group[rank % len(group)] for group in groups for rank in range(self.world)]
         occurrences.sort(key=self.points.__getitem__)
         rows = np.array(occurrences).reshape(self.world, len(groups))
@@ -181,6 +198,9 @@ class _Order:
 
 
 class _Checkpoint:
+    """Save cue factor pairs in lora and optional text factor pairs in stream. readout holds the coefficients,
+    handle any separate unmatched-answer parameters, and aux the active predictor's weights. opt and state
+    restore the optimizer, update number, logs and cached adapter-off losses. args and kernels constrain resume."""
     def __init__(self, out, args, encoder, readout, aux, step, rank):
         self.out, self.args, self.encoder = out, args, encoder
         self.readout, self.aux, self.step, self.rank = readout, aux, step, rank
@@ -237,12 +257,11 @@ class _Checkpoint:
         if 'world_size' in saved and saved['world_size'] != self.args.world_size:
             changes['world_size'] = (saved['world_size'], self.args.world_size)
         smoke = set(changes) == {'max_updates'} and self.args.tag.startswith('smoke')
-        # --extend continues a finished run for more updates, with or without a decay of the learning rates
         extended = self.args.extend and set(changes) <= {'max_updates', 'decay_from', 'decay_factor'}
         if changes and not (smoke or extended):
             raise ValueError(f'resume with changed settings: {changes}')
         if getattr(self.args, 'mixed_lengths', False):
-            # An extension must mix only the remaining occurrences of a previously shortened pass.
+            # Preserve completed batches when mixing the remaining problems in a pass.
             ends = saved.get('mixed_pass_ends', [])
             if saved['max_updates'] > 0 and saved['max_updates'] != self.args.max_updates:
                 ends = [*ends, saved['max_updates']]
@@ -257,7 +276,8 @@ class _Checkpoint:
         if self.aux is not None:
             auxiliary = {key: value.detach().cpu() for key, value in self.aux.state_dict().items()}
         payload = {**self.encoder.state_dict(), 'readout': self.readout.coefficients().detach().cpu(),
-                   'handle': self.readout.handle(), 'aux': auxiliary, 'opt': self.step.state_dict(), 'kernels': kernels.fingerprint(),
+                   'handle': self.readout.handle(), 'aux': auxiliary, 'opt': self.step.state_dict(),
+                   'kernels': kernels.fingerprint(),
                    'state': self.state, 'args': vars(self.args)}
         tmp = path.with_suffix('.tmp')
         torch.save(payload, tmp)
@@ -277,13 +297,18 @@ class _Checkpoint:
             self.save(f'update_{update}.pt')
 
     def rolling(self):
-        kernels.verify()  # every rank, before rank 0 writes
+        kernels.verify()  # Kernel verification is collective even though only rank zero saves.
         self.save('checkpoint.pt')
         if self.rank == 0:
             (self.out / 'log.json').write_text(json.dumps(self.state['log'], indent=1))
 
 
 def _paired_summary(records, off, marks, data, include_marks):
+    """Report point-weighted answer losses and the paired on-minus-off difference. For each of 1,000 bootstrap
+    draws, sample whole problems with replacement and divide the sum of selected differences by their point count
+    (zero if empty). ci95 is the middle 95% of those means. The point arrays give the problem code, cache row,
+    distance bin and paired losses. Count tokens to the recorded first written answer. If that position is missing,
+    count to T1, the retained prefix endpoint."""
     prob = np.array([x[0] for x in records])
     rows = np.array([x[1] for x in records])
     bins = np.array([x[2] for x in records])
@@ -340,7 +365,7 @@ def _evaluate(ps, ro, ro0, order, checkpoint, encoder, marks, data, rank, world,
                 sums['future_problems'] = sums.get('future_problems', 0) + 1
         if mismatch is not None:
             sums['mismatch'] = mismatch.cpu().numpy()
-        kernels.verify()  # every rank, before rank 0 writes points or saves the best checkpoint
+        kernels.verify()
         gathered, gathered_sums = [None] * world, [None] * world
         if world > 1:
             dist.all_gather_object(gathered, records)
@@ -359,7 +384,10 @@ def _evaluate(ps, ro, ro0, order, checkpoint, encoder, marks, data, rank, world,
         summary.update(_arm_diagnostics(totals))
         if getattr(checkpoint.args, 'future_horizon', 0):
             count = int(totals['future_n'])
-            summary['future'] = {'rows': count, 'problems': sum(part.get('future_problems', 0) for part in gathered_sums)}
+            summary['future'] = {
+                'rows': count,
+                'problems': sum(part.get('future_problems', 0) for part in gathered_sums)
+            }
             for key in ('on', 'off', 'uniform', 'entropy'):
                 summed = sum(part.get('future_' + key, 0.) for part in gathered_sums)
                 summary['future'][key] = summed / count if count else None
@@ -383,7 +411,7 @@ def _record(result, gm, gs, update, started, dev, world, stream):
                            torch.cuda.max_memory_allocated() / 2**30 if cuda else 0.], device=dev, dtype=torch.float64)
     if world > 1:
         dist.all_reduce(values)
-        dist.all_reduce(memory, op=dist.ReduceOp.MAX)  # the largest peak over ranks, for every arm
+        dist.all_reduce(memory, op=dist.ReduceOp.MAX)
     record = {'update': update, 'on': float(values[0] / values[2]), 'points': int(values[2]),
               'tokens': int(values[3]), 'sec': round(time.time() - started, 2),
               'grad_norm': round(gm, 3), 'peak_gb': round(float(memory[1]), 1)}
@@ -421,8 +449,9 @@ _SUMS = ('chunk_points', 'chunk_n', 'chunk_real', 'chunk_copy', 'chunk_swap', 'c
 
 
 def _arm_diagnostics(sums):
-    """Means of the chunk arm's matched reads per compared point and of the pair arm's reads per pair; empty for the
-    other arms. `sums` holds the _SUMS totals of one update or one evaluation, already added over ranks."""
+    """Average real, copied-state, swapped-chunk and chunk-only errors over the same compared points.
+    For assignment pairs, move is the mean later minus earlier margin. right_early and right_late are the
+    fractions assigned correctly at the two endpoints, counting ties as half. Pool counts across ranks."""
     out = {}
     if sums.get('chunk_points'):
         compared = sums.get('chunk_n', 0.)
@@ -440,15 +469,15 @@ def _arm_diagnostics(sums):
 
 
 def run(args, encoder=None, data=None, tries=None, readout_state=None):
-    """Run the real loop; optional dependencies also support small CPU regression fixtures."""
+    """Train from the latest checkpoint when available and return the final state with update and evaluation records."""
     world = int(os.environ.get('WORLD_SIZE', '1'))
-    if world > 1:  # NCCL refuses two ranks on one GPU; gloo carries the same collectives when ranks share GPUs
+    if world > 1:  # NCCL requires a separate GPU for each local rank.
         dist.init_process_group('gloo' if world > torch.cuda.device_count() else 'nccl')
     rank = dist.get_rank() if world > 1 else 0
     args.world_size = world
     if encoder is None:
         from .encoder import Encoder
-        local_rank = int(os.environ.get('LOCAL_RANK', '0')) % torch.cuda.device_count()  # several ranks may share a GPU
+        local_rank = int(os.environ.get('LOCAL_RANK', '0')) % torch.cuda.device_count()
         torch.cuda.set_device(local_rank)
         torch.manual_seed(args.seed)
         encoder = Encoder(r=args.rank, alpha=args.rank, stream_rank=args.stream_rank,
@@ -470,14 +499,14 @@ def run(args, encoder=None, data=None, tries=None, readout_state=None):
     latent = LatentPredictor(len(stats[0]), args.latent_dim).to(dev) if args.latent_w > 0 else None
     chunk = None
     if args.chunk_w > 0:
-        saved = np.load(args.chunk_stats)  # mean and sd of read-alone chunk cue states (scripts: chunk_screen.py)
+        saved = np.load(args.chunk_stats)  # Statistics describe the cue state after a chunk read in isolation.
         chunk = ChunkPredictor(saved['mean'], saved['sd']).to(dev)
     arms = [aux is not None, latent is not None, chunk is not None, args.pair_w > 0]
     assert sum(arms) <= 1, 'the separate output, cue-state prediction, chunk and pair arms are separate arms'
     assert not (chunk is not None or args.pair_w > 0) or (args.spr_beta or 0) > 0, 'both arms add to self-prediction'
     for span in (args.chunk_span, args.pair_span):
         assert span > 0 and span % 256 == 0, 'spans are positive multiples of the 256-token grid'
-    extra = next((module for module in (aux, latent, chunk) if module is not None), None)  # saved as 'aux'
+    extra = next((module for module in (aux, latent, chunk) if module is not None), None)
     step = TrainingStep(encoder, ro, args, extra)
     if world > 1:
         step.broadcast()
@@ -499,7 +528,10 @@ def run(args, encoder=None, data=None, tries=None, readout_state=None):
     checkpoint = _Checkpoint(out, args, encoder, ro, extra, step, rank)
     checkpoint.resume(dev)
     state = checkpoint.state
-    say(f"[train] world {world}; {len(order.train)} training problems; {order.max_updates} updates; norm {order.norm:.2f}", flush=True)
+    say(
+        f"[train] world {world}; {len(order.train)} training problems; {order.max_updates} updates; norm {order.norm:.2f}",
+        flush=True
+    )
     cuda = str(dev).startswith('cuda')
     if cuda:
         torch.cuda.reset_peak_memory_stats()
@@ -511,7 +543,7 @@ def run(args, encoder=None, data=None, tries=None, readout_state=None):
         rate = step.set_rates(update, order.max_updates)
         result, gm, gs = step.step(ps, problem, order.divisor(problem), world, update)
         if update == start:
-            kernels.verify()  # stop on the first update if a training kernel ran without a fixed setting
+            kernels.verify()
         if cuda:
             torch.cuda.synchronize()
         state['update'] = update + 1

@@ -1,5 +1,8 @@
 #!/bin/bash
-# Freeze reviewed pilot inputs; credentials remain an unread symlink.
+# Copy the pilot inputs into a new snapshot, verify their hashes and link the credentials file.
+# Use a new path under /n/netscratch. frozen.json maps relative file names to SHA-256 digests.
+# The credentials link is outside that manifest. Publish the copy only if the source still matches every digest.
+# Usage: bash cluster/freeze_pilot.sh /absolute/new/snapshot
 set -euo pipefail
 source_dir=$(cd "$(dirname "$0")/.." && pwd)
 freeze_python=${UV_PROJECT_ENVIRONMENT:+$UV_PROJECT_ENVIRONMENT/bin/python}

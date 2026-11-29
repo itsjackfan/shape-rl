@@ -1,5 +1,5 @@
 # @package data.eval.math500
-# configs/lm_eval/math500.yaml: lm-eval minerva_math500 without its antlr4 4.11 import check (hydra-core pins antlr4 4.9).
+# The local task uses the pinned ANTLR 4.9 runtime. The upstream task checks for 4.11 on import.
 task: shape_math500
 suite: math
 metric: "math_verify,none"

@@ -1,6 +1,6 @@
-"""MATH-500 for lm-eval without minerva_math's antlr4 4.11 import check (hydra-core 1.3 pins antlr4 4.9).
-Same prompts, 4-shot samples and `math_verify` metric as lm-eval 0.4.13 `minerva_math500` (copied from
-lm_eval/tasks/minerva_math/utils.py). `boxed` = this repo's RL grader (last \\boxed answer vs the dataset answer)."""
+"""Format four worked math examples for evaluation. Score generated solutions both by symbolic verification
+and by comparing the last boxed answer with the reference answer. math_verify compares the parsed generated
+text with the parsed worked solution. boxed applies the training grader to the generated text as a finished try."""
 from math_verify import parse, verify
 
 from shape_rl.rewards import grade

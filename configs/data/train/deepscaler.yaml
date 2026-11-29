@@ -1,5 +1,4 @@
 # @package data.train.deepscaler
-# DeepScaleR-Preview competition problems (shape_rl.data.deepscaler), one row per distinct problem; copies of evaluation
-# problems (MATH-500: 51 flagged, AIME 2024 and GSM8K test: none) dropped (scripts/tmp_ssl-diag/dataset_check.py).
+# Keep distinct competition problems and omit those in the exclusion file.
 _target_: shape_rl.data.deepscaler
 exclude: ${output_root}/ssl-diag/dataset_check/exclude_deepscaler.json
