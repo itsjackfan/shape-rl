@@ -1,7 +1,8 @@
 """First-answer evaluation (as Kaden's task-4 metric): for each held-out problem, `draws` samples at the policy temperature,
 each graded by its first complete \\boxed (rewards.first_boxed). Seeds: seed XOR the problem id, the same for every model, so
-two models are compared on matched draws. Writes <run>/firstbox/<ckpt or base>/outcomes.jsonl (one line per problem: suite,
-id, the draws' grades) and summary.json. Problems: MATH-500 and the first n GSM8K test questions."""
+two models are compared on matched draws. Writes <run>/firstbox/<ckpt or base><name>/outcomes.jsonl (one line per problem:
+suite, id, the draws' grades) and summary.json. Suites (firstbox.suites): math500, gsm8k (the first gsm8k_n test questions),
+aime24, aime25 (30 problems each)."""
 import json
 
 import datasets
@@ -14,11 +15,17 @@ from shape_rl.rewards import _match, first_boxed
 from shape_rl.rollout import prompt_id
 
 
+SUITES = {
+    "math500": lambda F: [(x["problem"], x["answer"]) for x in datasets.load_dataset("HuggingFaceH4/MATH-500", split="test")],
+    "gsm8k": lambda F: [(x["question"], x["answer"].split("####")[-1].strip())
+                        for x in datasets.load_dataset("openai/gsm8k", "main", split="test").select(range(F.gsm8k_n))],
+    "aime24": lambda F: [(x["problem"], str(x["answer"])) for x in datasets.load_dataset("HuggingFaceH4/aime_2024", split="train")],
+    "aime25": lambda F: [(x["problem"], str(x["answer"])) for x in datasets.load_dataset("math-ai/aime25", split="test")],
+}
+
+
 def problems(cfg) -> list[dict]:
-    m = datasets.load_dataset("HuggingFaceH4/MATH-500", split="test")
-    g = datasets.load_dataset("openai/gsm8k", "main", split="test").select(range(cfg.firstbox.gsm8k_n))
-    rows = [dict(suite="math500", q=x["problem"], answer=x["answer"]) for x in m]
-    rows += [dict(suite="gsm8k", q=x["question"], answer=x["answer"].split("####")[-1].strip()) for x in g]
+    rows = [dict(suite=s, q=q, answer=a) for s in cfg.firstbox.suites for q, a in SUITES[s](cfg.firstbox)]
     for r in rows:
         r["messages"] = [{"role": "user", "content": MATH_PROMPT.format(q=r["q"])}]
         r["id"] = prompt_id(r["messages"])
@@ -30,7 +37,7 @@ def run(cfg):
     from transformers import AutoTokenizer
     from vllm import LLM, SamplingParams, TokensPrompt
 
-    out = paths.job_dir(paths.run_dir(cfg) / "firstbox" / (cfg.ckpt or "base"))
+    out = paths.job_dir(paths.run_dir(cfg) / "firstbox" / f"{cfg.ckpt or 'base'}{cfg.firstbox.name}")
     model = str(paths.run_dir(cfg) / cfg.ckpt) if cfg.ckpt else cfg.model.path
     tok = AutoTokenizer.from_pretrained(cfg.model.path)
     P, F = problems(cfg), cfg.firstbox
