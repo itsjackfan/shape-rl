@@ -3,6 +3,7 @@ ablation: ssl-diag-spr-combo-onceread
 output_root: ${oc.env:SHAPE_RL_OUTPUT_ROOT,outputs}
 log_path: EXPERIMENT_LOG.md
 seed: 0
+prompt_fraction: 1.0
 rank: 16
 epochs: 15
 batch_size: 4
