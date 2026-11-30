@@ -219,8 +219,19 @@ class DeltaWeight(AdvantageEstimator):
         weight_nT = (1 + self.scale * sign_n1 * delta_nT).clamp(min=0)
         loss_nT = mask_nT.bool()
         read = read_nT.sum().clamp(min=1)
-        self.metrics = dict(mean_weight=weight_nT[loss_nT].mean(), read_share=read_nT[loss_nT].float().mean(),
+        weights = weight_nT[loss_nT]
+        # Spread of the predicted deltas inside one try, averaged over tries with a prediction.
+        count_n = read_nT.sum(1).clamp(min=1)
+        centred_nT = (delta_nT - (delta_nT.sum(1) / count_n)[:, None]) * read_nT
+        within_n = (centred_nT.square().sum(1) / count_n).sqrt()
+        good_nT, bad_nT = read_nT & (plain_n > 0)[:, None], read_nT & (plain_n < 0)[:, None]
+        self.metrics = dict(mean_weight=weights.mean(), weight_std=weights.std(), weight_min=weights.min(),
+                            weight_max=weights.max(), read_share=read_nT[loss_nT].float().mean(),
                             mean_delta=delta_nT.sum() / read, mean_abs_delta=delta_nT.abs().sum() / read,
+                            delta_within_std=within_n.sum() / read_nT.any(1).sum().clamp(min=1),
+                            delta_good=delta_nT[good_nT].sum() / good_nT.sum().clamp(min=1),
+                            delta_bad=delta_nT[bad_nT].sum() / bad_nT.sum().clamp(min=1),
+                            good_token_share=good_nT.sum() / read, bad_token_share=bad_nT.sum() / read,
                             reader_seconds=time.perf_counter() - start)
         return plain_n[:, None] * weight_nT * mask_nT
 

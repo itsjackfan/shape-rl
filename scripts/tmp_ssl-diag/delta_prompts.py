@@ -13,7 +13,7 @@ from credit.delta_source import load_spr
 run = Path(sys.argv[1])
 cfg = OmegaConf.load(run / 'config.yaml')
 chunks = load_spr(cfg.spr_root, read_states=False)['chunks']
-splits = dict(zip(('fit', 'val', 'test'), split_indices(chunks, cfg.prompt_fraction, cfg.seed)))
+splits = dict(zip(('fit', 'val', 'test'), split_indices(chunks, cfg.get('prompt_fraction', 1.), cfg.seed)))
 saved = np.load(run / 'splits.npz')
 for name, indices in splits.items():
     assert np.array_equal(indices, saved[name]), f'{name} split differs from the saved one'
