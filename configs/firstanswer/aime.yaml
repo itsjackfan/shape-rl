@@ -1,0 +1,12 @@
+# @package _global_
+# First-answer evaluation on AIME 2024 and 2025 (30 problems each), replacing the benchmark suite: +firstanswer=aime
+defaults:
+  - /rollout: default
+model:
+  max_new_tokens: 16384
+eval:
+  first_answer:
+    suites: [aime24, aime25]
+    draws: 4
+    temperature: 1.0
+  delete_evaluated: false

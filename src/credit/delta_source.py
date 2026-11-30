@@ -13,7 +13,8 @@ from safetensors.numpy import load_file
 from transformers import AutoConfig, AutoTokenizer
 
 
-def load_spr(root):
+def load_spr(root, read_states=True):
+    """Without states, keep every chunk: check the result against the saved split before relying on it."""
     root = Path(root)
     advantage = root / 'chunkattr-causal-advantage/paragraphs-2500-n64'
     states = root / 'chunkattr-adv-probe/all-2500'
@@ -26,7 +27,7 @@ def load_spr(root):
     tokenizer = AutoTokenizer.from_pretrained(cfg.model.path)
     vocabulary = tokenizer.batch_decode([[i] for i in range(len(tokenizer))])
     boundaries = {trace_id: paragraph_ends(tokenizer, vocabulary, trace['ids']) for trace_id, trace in traces.items()}
-    hidden = load_states(states, boundaries)
+    hidden = load_states(states, boundaries) if read_states else dict.fromkeys(boundaries)
     rows, before, after = [], [], []
     for trace_id, group in labels.groupby('trace_id'):
         if trace_id not in hidden:
@@ -39,17 +40,19 @@ def load_spr(root):
         # Keep SPR's original cohort, including its next-state availability requirement.
         for index in range(1, len(ends) - 1):
             start, end, next_end = map(int, ends[index - 1:index + 2])
-            if any(position - 1 not in at_hidden for position in (start, end, next_end)):
+            if read_states and any(position - 1 not in at_hidden for position in (start, end, next_end)):
                 continue
             width = end - start
             delta = probability[end] - probability[start] if start in probability and end in probability else np.nan
             rows.append(dict(trace_id=trace_id, prompt_id=traces[trace_id]['prompt_id'], a=start, w=width,
                              rel0=start / length, rel1=end / length, logw=np.log(width), logT=np.log(length),
                              p_before=probability.get(start, np.nan), A_cur=delta))
-            before.append(at_hidden[start - 1])
-            after.append(at_hidden[end - 1])
+            if read_states:
+                before.append(at_hidden[start - 1])
+                after.append(at_hidden[end - 1])
     config = AutoConfig.from_pretrained(cfg.model.path).get_text_config()
-    return {'chunks': pd.DataFrame(rows), 'states': np.stack([before, after], axis=1), 'traces': traces,
+    return {'chunks': pd.DataFrame(rows), 'states': np.stack([before, after], axis=1) if read_states else None,
+            'traces': traces,
             'model': cfg.model.path, 'read_layer': config.num_hidden_layers}
 
 
@@ -68,7 +71,11 @@ def load_traces(cfg, wanted):
 def paragraph_ends(tokenizer, vocabulary, ids):
     box = tokenizer.decode(ids).rfind('\\boxed')
     cut = bisect.bisect(range(len(ids) + 1), box, key=lambda position: len(tokenizer.decode(ids[:position]))) - 1
-    ids = ids[:cut]
+    return paragraph_cuts(vocabulary, ids[:cut])
+
+
+def paragraph_cuts(vocabulary, ids):
+    """Return the exclusive end of each paragraph, a span closed by the token that completes a blank line."""
     pieces = [vocabulary[token] for token in ids]
     character_ends = np.cumsum([len(piece) for piece in pieces])
     cuts = sorted({0, len(ids)} | {int(np.searchsorted(character_ends, match.end())) + 1

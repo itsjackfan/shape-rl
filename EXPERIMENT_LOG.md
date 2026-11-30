@@ -89,3 +89,4 @@ Exploratory diagnosis of why the value-based arms of ssl-cluster degrade, and of
 - 2026-11-29 20:33 - ssl-diag-spr-combo: combine ssl-diag LoRA-style readout heads with spr delta objective to predict delta to weight GRPO credit --> replace ssl-diag readout head with credit delta estimation + post-Q last-layer hidden state before and after chunk, predict a regression on the delta score as the readout; use 64 rollouts of data as in chunkattr-adv-probe
 - 2026-11-29 22:40 - ssl-diag-spr-combo-onceread: same as above but efficient
 - 2026-11-29 23:06 - ssl-diag-spr-combo-smoke: same as above but smaller sample size
+- 2026-11-29 23:28 - ssl-diag-GRPO: using the frozen, trained lora adapter as a GRPO credit weight

@@ -187,6 +187,44 @@ class ConservedStep(StepCredit):
         return adv_nT
 
 
+class DeltaWeight(AdvantageEstimator):
+    """Weight each paragraph's tokens by a frozen reader's predicted change d in the chance of a correct answer.
+    Paragraphs after the first and before the first box get w = max(0, 1 + scale * s * d). With sign_aware, s is the
+    sign of the try's group-relative advantage, so a helpful paragraph gains credit in a good try and loses blame in a
+    bad one. Otherwise s = 1. All other tokens keep w = 1. The token advantage is the try's advantage times w."""
+    needs_rollouts = True
+
+    def __init__(self, checkpoint, scale=1.0, sign_aware=True, batch_size=4):
+        super().__init__()
+        self.checkpoint, self.scale, self.sign_aware, self.batch_size = checkpoint, scale, sign_aware, batch_size
+        self.reader = None
+
+    def forward(self, rewards_N, G, local, obs):
+        import time
+
+        mask_nT, plain_n = obs["completion_mask"], obs["plain"]
+        if self.reader is None:
+            from credit.delta_reader import DeltaReader
+
+            self.reader = DeltaReader(self.checkpoint, plain_n.device, obs["flop_model"], self.batch_size)
+        start = time.perf_counter()
+        delta_nT = torch.zeros_like(mask_nT, dtype=plain_n.dtype)
+        read_nT = torch.zeros_like(mask_nT, dtype=torch.bool)
+        for i, (box, _, _) in enumerate(obs["boxes"]):
+            prompt = obs["prompt_ids"][i][obs["prompt_mask"][i].bool()].tolist()
+            for begin, end, delta in self.reader.deltas(prompt, obs["completion_ids"][i, :box].tolist()):
+                delta_nT[i, begin:end], read_nT[i, begin:end] = delta, True
+        self.flops, self.reader.flops = self.reader.flops, 0.
+        sign_n1 = torch.sign(plain_n)[:, None] if self.sign_aware else 1.
+        weight_nT = (1 + self.scale * sign_n1 * delta_nT).clamp(min=0)
+        loss_nT = mask_nT.bool()
+        read = read_nT.sum().clamp(min=1)
+        self.metrics = dict(mean_weight=weight_nT[loss_nT].mean(), read_share=read_nT[loss_nT].float().mean(),
+                            mean_delta=delta_nT.sum() / read, mean_abs_delta=delta_nT.abs().sum() / read,
+                            reader_seconds=time.perf_counter() - start)
+        return plain_n[:, None] * weight_nT * mask_nT
+
+
 class SampledStep(StepCredit):
     """Estimate credit from two sets of continuations per prefix. Equal-reward groups get zero correction
     but can still contribute to the fixed-prefix diagnostic."""

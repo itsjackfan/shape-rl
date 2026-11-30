@@ -10,12 +10,17 @@ from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
 
-def split_indices(chunks):
+def split_indices(chunks, prompt_fraction=1., seed=0):
     groups = chunks.prompt_id.values
     target = chunks.A_cur.values
     train, test = next(GroupShuffleSplit(1, test_size=0.2, random_state=0).split(target, target, groups))
     fit, val = next(GroupShuffleSplit(1, test_size=0.15, random_state=1).split(train, target[train], groups[train]))
-    return tuple(indices[np.isfinite(target[indices])] for indices in (train[fit], train[val], test))
+    splits = tuple(indices[np.isfinite(target[indices])] for indices in (train[fit], train[val], test))
+    if prompt_fraction < 1:
+        prompts = chunks.prompt_id.unique()
+        kept = np.random.default_rng(seed).choice(prompts, int(len(prompts) * prompt_fraction), replace=False)
+        splits = tuple(indices[np.isin(groups[indices], kept)] for indices in splits)
+    return splits
 
 
 def metrics(chunks, predictions, indices):

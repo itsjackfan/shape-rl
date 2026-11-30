@@ -1,0 +1,10 @@
+# @package data.train.s0_mixed
+# GSM8K and MATH training prompts the model solves sometimes in ssl-1/s0-data, without the prompts the delta
+# reader was fitted or selected on (scripts/tmp_ssl-diag/delta_prompts.py writes the list).
+_target_: shape_rl.data.by_solve_rate
+rollouts: ${output_root}/ssl-1/s0-data
+cap: ${model.max_new_tokens}
+exclude: ${output_root}/ssl-diag/ssl-diag-spr-combo-smoke/reader_prompts.json
+sources:
+  gsm8k: {_target_: shape_rl.data.gsm8k, split: train}
+  math: {_target_: shape_rl.data.math, split: train}

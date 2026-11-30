@@ -99,6 +99,39 @@ def first_box_eval(cfg, pretrained, out, rows):
     return {"test/first_answer_success": rate, "test/mean_score": rate}
 
 
+def first_answer_eval(cfg, pretrained, out):
+    """Grade the first nonempty box of each draw on held-out suites. Seeds depend only on the problem, so two
+    policies are compared on matched draws. outcomes.jsonl keeps each problem's suite, reference and grades."""
+    from transformers import AutoTokenizer
+
+    from shape_rl.rewards import first_answer, first_grade, stop_ids
+    from shape_rl.rollout import Engine
+
+    options = cfg.eval.first_answer
+    rows = [dict(suite=suite, **row) for suite in options.suites for row in data.first_answer_suite(suite)]
+    tok = AutoTokenizer.from_pretrained(cfg.model.path)
+    stops = stop_ids(tok, cfg.model.path)
+    keys = [data.prompt_id(row["prompt"]) for row in rows]
+    prompts = [data.chat_prompt_ids(tok, row["prompt"], cfg.model.chat_template_kwargs) for row in rows]
+    gold = {key: row["answer"] for key, row in zip(keys, rows)}
+    seeds = {key: cfg.seed ^ int(key[:8], 16) for key in keys}
+    grades = {}
+
+    def collect(key, samples):
+        grades[key] = [first_grade(gold[key], first_answer(tok, ids, stops)[2]) for ids, _ in samples]
+
+    caps = [cfg.model.max_new_tokens] * len(rows)
+    Engine(cfg, stops, pretrained).run(prompts, options.draws, caps, options.temperature, keys, collect,
+                                       lambda: None, seeds=seeds)
+    with (out / "outcomes.jsonl").open("w") as f:
+        for key, row in zip(keys, rows):
+            f.write(json.dumps(dict(suite=row["suite"], prompt_id=key, gold=gold[key], grades=grades[key])) + "\n")
+    rates = {suite: [sum(grades[k]) / len(grades[k]) for k, row in zip(keys, rows) if row["suite"] == suite]
+             for suite in options.suites}
+    metrics = {f"test/first_answer/{suite}": sum(r) / len(r) for suite, r in rates.items()}
+    return {**metrics, "test/mean_score": sum(metrics.values()) / len(metrics)}
+
+
 def run(cfg):
     paths.guard(cfg)
     run_dir = paths.run_dir(cfg)
@@ -117,6 +150,8 @@ def run(cfg):
     if reader:
         (out / "reader_identity.json").write_text(json.dumps(identity, indent=2))
         metrics = results = first_box_eval(cfg, pretrained, out, rows)
+    elif cfg.eval.get("first_answer"):
+        metrics = results = first_answer_eval(cfg, pretrained, out)
     else:
         benches = cfg.data.eval
         model_args = ",".join(a for a in (f"pretrained={pretrained}", cfg.eval.model_args, cfg.eval.backend_args) if a)

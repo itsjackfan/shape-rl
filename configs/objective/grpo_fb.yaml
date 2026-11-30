@@ -1,0 +1,7 @@
+defaults: [grpo, _self_]
+# Grade the first nonempty box and stop the loss at its end. Truncated tries are still graded.
+rewards:
+  correctness:
+    _target_: shape_rl.rewards.FirstBoxCorrectness
+trl:
+  mask_truncated_completions: false

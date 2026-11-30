@@ -51,6 +51,16 @@ def math(split="train"):
     return ds.filter(lambda x: bool(x["answer"]))
 
 
+FIRST_ANSWER_SUITES = {"aime24": ("HuggingFaceH4/aime_2024", "train"), "aime25": ("math-ai/aime25", "test")}
+
+
+def first_answer_suite(name):
+    import datasets
+
+    repo, split = FIRST_ANSWER_SUITES[name]
+    return [{"prompt": _chat(x["problem"]), "answer": str(x["answer"])} for x in datasets.load_dataset(repo, split=split)]
+
+
 def norm_problem(q: str) -> str:
     """Normalize case, math delimiters and whitespace to match duplicate problems."""
     import re
@@ -107,12 +117,13 @@ def dapo17k(exclude: str | None = None):
 
 def by_solve_rate(
     sources: dict, rollouts: str, cap: int,
-    lo: float = 0.0, hi: float = 1.0, passes: int = 1, seed: int = 0
+    lo: float = 0.0, hi: float = 1.0, passes: int = 1, seed: int = 0, exclude: str | None = None
 ):
     """Keep prompts with lo < success rate < hi in the saved prompt shards. Divide the number of correct tries
     within cap by all sampled tries, counting the stop token toward cap. Truncated and over-cap tries count as
     failures. A source prompt needs matching samples. For multiple passes, copy and shuffle the retained set
-    with seed + pass index. Use one epoch without trainer shuffling to preserve this order across restarts."""
+    with seed + pass index. Use one epoch without trainer shuffling to preserve this order across restarts.
+    The optional exclusion file is a JSON list of prompt IDs to drop."""
     import glob
 
     import datasets
@@ -124,6 +135,8 @@ def by_solve_rate(
     rate = {p: np.mean([r == 1 and len(i) <= cap for i, r in zip(ids, rs)])
             for p, ids, rs in zip(df.prompt_id, df.sample_ids, df.sample_rewards)}
     keep = {p for p, r in rate.items() if lo < r < hi}
+    if exclude:
+        keep -= set(json.loads(open(exclude).read()))
     ds = datasets.concatenate_datasets(list(sources.values())).filter(lambda x: prompt_id(x["prompt"]) in keep)
     return ds if passes == 1 else datasets.concatenate_datasets([ds.shuffle(seed=seed + p) for p in range(passes)])
 

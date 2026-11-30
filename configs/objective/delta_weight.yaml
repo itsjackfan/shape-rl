@@ -1,0 +1,8 @@
+defaults: [grpo_fb, _self_]
+# Multiply each paragraph's advantage by 1 + scale * sign * predicted delta from the frozen delta reader.
+estimator:
+  _target_: shape_rl.advantage.DeltaWeight
+  checkpoint: ${output_root}/ssl-diag/ssl-diag-spr-combo-smoke/best.pt
+  scale: 1.0
+  sign_aware: true
+  batch_size: 4  # Paragraphs per cue forward pass.

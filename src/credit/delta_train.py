@@ -60,11 +60,7 @@ def main():
     rng = np.random.default_rng(cfg.seed)
     data = load_spr(args.spr_root)
     chunks = data['chunks']
-    fit, val, test = split_indices(chunks)
-    if cfg.prompt_fraction < 1:
-        prompts = chunks.prompt_id.unique()
-        kept = np.random.default_rng(cfg.seed).choice(prompts, int(len(prompts) * cfg.prompt_fraction), replace=False)
-        fit, val, test = (indices[np.isin(chunks.prompt_id.values[indices], kept)] for indices in (fit, val, test))
+    fit, val, test = split_indices(chunks, cfg.prompt_fraction, cfg.seed)
     results = baseline_scores(data, fit, test)
     np.savez(out / 'splits.npz', fit=fit, val=val, test=test)
     from .encoder import Encoder
