@@ -15,13 +15,26 @@ uses. `design/` holds design notes: they record decisions and are not documentat
 
 ## Delta regression
 
-`launch_delta.py --spr-root <outputs/spr>` checks the experiment log and submits `credit.delta_train` using the existing
-queue selector. `credit.delta_source` reads the saved 64-rollout labels, original baseline states, and tokenized traces
-directly. It retains the original SPR cohort and prompt splits, including the next-chunk availability filter.
-No export step or regenerated rollouts are required. `export_delta.py` is the unused earlier export utility.
-`configs/credit/delta.yaml` configures cue-only LoRA and a linear paired-state readout trained with raw probability-delta MSE.
-The best checkpoint uses validation Spearman; the held-out test is evaluated once after selection.
-Jobs do not requeue because this standalone trainer does not resume optimizer state.
+A delta is the change in the chance of a correct answer across one paragraph of a response, estimated from 64
+sampled answers before and after it. The reader is a cue-only LoRA adapter with a linear head on the cue states
+before and after the paragraph, trained with mean squared error on the raw delta (`credit.delta_train`,
+`configs/credit/delta.yaml`; `delta_smoke.yaml` uses a tenth of the prompts). `credit.delta_source` reads the SPR
+labels, baseline states and tokenized responses directly and keeps the SPR cohort and prompt splits. The saved
+`best.pt` is the epoch with the best validation Spearman; the test split is scored once at the end. Jobs do not
+requeue because the trainer does not save optimizer state.
+
+| File | What it does |
+|---|---|
+| `launch_delta.py` | Check the experiment log and submit `credit.delta_train` on one GPU: `--spr-root <outputs/spr> [--config CONFIG]`. |
+| `delta_prompts.py` | Reproduce a reader run's saved split and write `reader_prompts.json`, the prompts it was fitted or selected on. |
+| `delta_offline.py` | Score a reader's test split through the online reader. Its scores should match the saved test scores. Print predictions against labels by response correctness, length and label size, and save one row per paragraph. |
+| `export_delta.py` | Unused: the earlier export of the SPR data to one file. |
+
+Policy training with the reader: `objective=delta_weight` (`shape_rl.advantage.DeltaWeight`, reader in
+`credit.delta_reader`) multiplies each paragraph's advantage by `max(0, 1 + sign * delta)`, where the sign is that of
+the response's advantage. `data/train=[s0_mixed]` drops the prompts in the reader's `reader_prompts.json`.
+`objective=grpo_fb` is the same run without weighting. `+firstanswer=aime` on the `eval` entry grades first answers
+on AIME 2024 and 2025. Do not sync the worktree while a training job runs: the sync deletes the job's Hydra log.
 
 ## Job wrappers
 
