@@ -13,6 +13,16 @@ under these names: the procedure in `corpus_runbook.md` copies `corpus_split.py`
 `corpus_runbook.md` is the procedure that splits the unused problems, generates their tries and assigns their
 uses. `design/` holds design notes: they record decisions and are not documentation of the code.
 
+## Delta regression
+
+`launch_delta.py --spr-root <outputs/spr>` checks the experiment log and submits `credit.delta_train` using the existing
+queue selector. `credit.delta_source` reads the saved 64-rollout labels, original baseline states, and tokenized traces
+directly. It retains the original SPR cohort and prompt splits, including the next-chunk availability filter.
+No export step or regenerated rollouts are required. `export_delta.py` is the unused earlier export utility.
+`configs/credit/delta.yaml` configures cue-only LoRA and a linear paired-state readout trained with raw probability-delta MSE.
+The best checkpoint uses validation Spearman; the held-out test is evaluated once after selection.
+Jobs do not requeue because this standalone trainer does not resume optimizer state.
+
 ## Job wrappers
 
 | File | What it does |
