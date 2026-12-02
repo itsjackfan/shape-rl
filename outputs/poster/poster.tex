@@ -1,0 +1,96 @@
+% Compile with LuaLaTeX: lualatex poster.tex
+\documentclass[12pt]{article}
+\usepackage{poster}
+\graphicspath{{figures/}}
+
+\begin{document}
+
+{\TitleSize\bfseries Leveraging Geometric Post-Training Techniques for Better Counterfactual Training}\par\vspace{20pt}
+{\AuthorSize Jack Fan \quad Kaden Zheng \qquad {\color{Muted}Harvard University \quad CS2823r}}\par
+\vspace{20pt}{\color{Rule}\rule{\textwidth}{3pt}}\par\vspace{10pt}
+
+% ======================================================= background
+\begin{minipage}[t]{0.27\textwidth}
+
+\Section{Background}
+
+\Sub{RL post-training}
+\begin{itemize}
+  \item \textbf{PPO} learns a separate critic model (often a copy of the policy model) that estimates future advantage by approximating the value function.
+  \item \textbf{GRPO} eliminates the critic model for efficiency, instead approximating the value function through a regularised Monte Carlo sample of rollouts.
+  \item \textbf{RLVR} uses rule-based verifiers and deterministic models to provide automated scalar rewards to rollouts at scale.
+\end{itemize}
+\Fig{bg_credit.pdf}{}
+
+\Sub{Alternative RL paradigms}
+There are a number of improvements and algorithms that have been introduced to combat problems in common RL algorithms. They primarily target:
+\begin{enumerate}
+    \item \textbf{Sample efficiency: } improving the information per rollout so less rollouts / forward passes are needed
+    \item \textbf{Reward estimation accuracy: } reducing reward variance or improving granularity of credit to improve reward signal per rollout
+\end{enumerate}
+
+\Sub{Related work}
+\begin{itemize}
+    \item \textbf{Dr.\ GRPO:} Improves GRPO regularisation to prevent lengthening incorrect responses as a form of reward hacking.
+    \item \textbf{DAPO:} continues sampling until all groups have an advantage and adds a per-token loss to improve policy gradient variance.
+    \item \textbf{GiGPO, BiPACE:} improves grouping to cluster based on steps taken with similar environmental conditions, then computes the relative advantage across those for step-level credit.
+    \item \textbf{VinePPO, BPO:} Monte Carlo samples from intermediate steps to simulate a PPO-style critic without the actual separate model.
+    \item \textbf{Entropy and attention markers:} high-entropy and high-attention tokens mark pivotal decisions and transitions between reasoning steps (Wang et al., 2025; Zhang et al., 2023), so we split rollouts into chunks at these tokens.
+\end{itemize}
+
+\Key{No method leverages information from the geometry of hidden states as a way to improve the advantage estimation signal and thus replace extra rollouts in GRPO.}
+
+\end{minipage}%
+\hfill
+% ======================================================= method
+\begin{minipage}[t]{0.42\textwidth}
+
+\Section{Method}
+
+\textbf{Goal:} learn a value / advantage estimator that gives credit to each chunk, so RL gets more from every rollout.
+
+\Sub{(a) Upper bound: resampling}
+\Fig{method_upper_bound.pdf}{\textbf{Left:} choosing between two paragraphs that have the same reward then rolling out to an answer is 5.66\% more successful with 8 resampled rollouts as compared to pure random choice. \textbf{Right:} on saved rollouts, resampled step credit gives the gradient precision of about 4.6$\times$ as many GRPO rollouts.}
+
+\Sub{(b) Causal attribution}
+\noindent\begin{minipage}[c]{0.48\linewidth}\Img{method_cue.pdf}\end{minipage}%
+\hfill
+\begin{minipage}[c]{0.48\linewidth}\Img{method_markers.pdf}\end{minipage}
+
+{\CaptionSize\color{Muted}A paragraph's credit Δ is the change in cue-sampled P(correct) across it, and the cue predicts outcomes only late in a rollout, so early paragraphs are the hard part.}\par
+
+\Sub{(c) Classify or predict Δ}
+\noindent\begin{minipage}[c]{0.48\linewidth}\Img{method_probes.pdf}\end{minipage}%
+\hfill
+\begin{minipage}[c]{0.48\linewidth}\Img{method_delta_pos.pdf}\end{minipage}
+
+{\CaptionSize\color{Muted}Probes on hidden states classify each paragraph or regress its Δ, and most paragraphs are neutral, with helpful ones peaking mid-rollout.}\par
+
+\end{minipage}%
+\hfill
+% ======================================================= results
+\begin{minipage}[t]{0.27\textwidth}
+
+\Section{Results}
+
+\Sub{Chunk credit improves GRPO}
+\Fig{result_grpo.pdf}{Qwen3.5-4B, 16 GRPO updates, 262 held-out math problems.}
+\Key{Chunk-level credit gives 1.15× the gain of plain GRPO.}
+
+Chunks carry causal credit that outcome rewards miss, and resampling recovers enough of it to improve GRPO.
+
+\Sub{Hidden states predict credit}
+\Img{result_probe_ablation.pdf}
+\Img{result_chunkgrpo.pdf}
+
+\Section{Next steps}
+\begin{enumerate}
+  \item \textbf{Sample efficiency:} cheaper credit from fewer resampled rollouts; selected-chunk resampling already keeps 57\% of the credit gain at 10.4× lower cost.
+  \item \textbf{Noisy data:} balance hurt, neutral and help labels.
+  \item \textbf{Better classifier:} stronger probes for early, harmful paragraphs.
+  \Img{result_overfit.pdf}
+\end{enumerate}
+
+\end{minipage}
+
+\end{document}
