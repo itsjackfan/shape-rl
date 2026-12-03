@@ -1,11 +1,10 @@
 # Conditional hidden-state credit for GRPO
 
-The first replay improved sampled solve rate by 2.73 percentage points
-over the matched stopping-status policy after one GRPO update. The 95%
-question-bootstrap interval is [0.43, 5.17] points across 58 development
-questions and 12 draws each. The four-draw and eight-draw blocks both
-favored the conditional rule. The interval describes one fixed training seed.
-See [the paired result](seed0-policy-results.json).
+After one GRPO update, the conditional rule gained 2.73 percentage points
+in seed zero and lost 0.43 in seed one against the matched stopping-status
+policy. Across the two fixed seeds the gain was 1.15 points, with a 95%
+question-bootstrap interval of [−0.50, 2.87]. Both seeds used the same
+58 development questions and 12 draws. [Paired results](policy-results.json)
 
 The policy keeps ordinary GRPO, the shared-prefix correction, and each
 branch's observed stopping contribution. It adds the part of the frozen
@@ -36,7 +35,7 @@ existing actor and its archived inputs.
   rows from the two cached first batches. The largest coefficient
   discrepancy is 1.46e−10. [Parity results](production-parity.json)
 - `aggregate.py` pairs evaluation results by question and request draw
-  and bootstraps questions. The second replay is tracked in the run root.
+  and bootstraps questions for the two completed replays.
 - `grade_ties.py` measures incremental branch choice with existing
   grades. Outside the old development set the hidden-plus-status score
   added −0.02 [−0.45, 0.43] points over status when observed grades tied.
