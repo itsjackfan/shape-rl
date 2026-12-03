@@ -1,0 +1,412 @@
+{
+  "seeds": [
+    2,
+    3
+  ],
+  "questions": 262,
+  "official_draws": 4,
+  "supplemental_draws": 12,
+  "candidate_minus": {
+    "bellman-status": {
+      "official": {
+        "mean": [
+          0.19083969465648856,
+          -1.8606870229007633,
+          2.1946564885496183
+        ],
+        "separate": {
+          "2": [
+            2.385496183206107,
+            -0.3816793893129771,
+            5.152671755725191
+          ],
+          "3": [
+            -2.00381679389313,
+            -4.770992366412214,
+            0.8587786259541985
+          ]
+        }
+      },
+      "new": {
+        "mean": [
+          -0.6202290076335877,
+          -1.78117048346056,
+          0.5407124681933843
+        ],
+        "separate": {
+          "2": [
+            2.067430025445293,
+            0.4770992366412213,
+            3.6895674300254457
+          ],
+          "3": [
+            -3.3078880407124682,
+            -4.993638676844784,
+            -1.6221374045801524
+          ]
+        }
+      },
+      "pooled": {
+        "mean": [
+          -0.4174618320610687,
+          -1.5028625954198473,
+          0.6440839694656488
+        ],
+        "separate": {
+          "2": [
+            2.1469465648854964,
+            0.6202290076335878,
+            3.6736641221374047
+          ],
+          "3": [
+            -2.9818702290076335,
+            -4.46087786259542,
+            -1.5028625954198473
+          ]
+        }
+      }
+    },
+    "ordinary": {
+      "official": {
+        "mean": [
+          -0.3816793893129771,
+          -2.2423664122137406,
+          1.4790076335877862
+        ],
+        "separate": {
+          "2": [
+            2.767175572519084,
+            0.0,
+            5.343511450381679
+          ],
+          "3": [
+            -3.530534351145038,
+            -6.202290076335878,
+            -0.8587786259541985
+          ]
+        }
+      },
+      "new": {
+        "mean": [
+          -0.7792620865139945,
+          -1.9720101781170483,
+          0.3975826972010178
+        ],
+        "separate": {
+          "2": [
+            2.7671755725190845,
+            1.176844783715013,
+            4.3893129770992365
+          ],
+          "3": [
+            -4.325699745547073,
+            -6.106870229007635,
+            -2.5763358778625953
+          ]
+        }
+      },
+      "pooled": {
+        "mean": [
+          -0.6798664122137404,
+          -1.7771946564885497,
+          0.4174618320610687
+        ],
+        "separate": {
+          "2": [
+            2.767175572519084,
+            1.3120229007633588,
+            4.222328244274809
+          ],
+          "3": [
+            -4.126908396946565,
+            -5.678077290076335,
+            -2.5763358778625953
+          ]
+        }
+      }
+    },
+    "bellman-witness": {
+      "official": {
+        "mean": [
+          0.09541984732824428,
+          -1.8606870229007633,
+          2.00381679389313
+        ],
+        "separate": {
+          "2": [
+            1.5267175572519085,
+            -0.9541984732824428,
+            4.103053435114504
+          ],
+          "3": [
+            -1.3358778625954197,
+            -4.198473282442748,
+            1.5267175572519085
+          ]
+        }
+      },
+      "new": {
+        "mean": [
+          -0.11132315521628507,
+          -1.3835877862595418,
+          1.1768447837150127
+        ],
+        "separate": {
+          "2": [
+            0.7951653944020358,
+            -0.8905852417302799,
+            2.480916030534351
+          ],
+          "3": [
+            -1.0178117048346058,
+            -2.67175572519084,
+            0.7323473282442635
+          ]
+        }
+      },
+      "pooled": {
+        "mean": [
+          -0.059637404580152674,
+          -1.1092557251908397,
+          0.9780534351145038
+        ],
+        "separate": {
+          "2": [
+            0.9780534351145038,
+            -0.42938931297709926,
+            2.385496183206107
+          ],
+          "3": [
+            -1.0973282442748091,
+            -2.552480916030534,
+            0.40553435114503816
+          ]
+        }
+      }
+    }
+  },
+  "arms": {
+    "2/bellman-status/16": {
+      "solve_rates": {
+        "official": {
+          "success": 0.7461832061068703,
+          "draws": 1048,
+          "mean_tokens": 3175.4179389312976
+        },
+        "new": {
+          "success": 0.7487277353689568,
+          "draws": 3144,
+          "mean_tokens": 3066.3409669211196
+        },
+        "pooled": {
+          "success": 0.7480916030534351,
+          "draws": 4192,
+          "mean_tokens": 3093.610209923664
+        }
+      },
+      "training_seconds": 7019.811456873082,
+      "measured_cost": {
+        "rollout_tokens": 7293545.0,
+        "estimator/branch_tokens": 2273847.0,
+        "estimator/reader_seconds": 4.6128474324941635,
+        "estimator/reader_prefill_tokens": 0.0,
+        "estimator/reader_flops": 0.0,
+        "estimator/divergent_reader_flops": 0.0,
+        "estimator/divergent_prefill_tokens": 0.0
+      }
+    },
+    "2/ordinary/16": {
+      "solve_rates": {
+        "official": {
+          "success": 0.7423664122137404,
+          "draws": 1048,
+          "mean_tokens": 3069.7232824427483
+        },
+        "new": {
+          "success": 0.7417302798982188,
+          "draws": 3144,
+          "mean_tokens": 3043.9872773536895
+        },
+        "pooled": {
+          "success": 0.7418893129770993,
+          "draws": 4192,
+          "mean_tokens": 3050.421278625954
+        }
+      },
+      "training_seconds": 6421.961260801181,
+      "measured_cost": {
+        "rollout_tokens": 7243380.0,
+        "estimator/branch_tokens": 0.0
+      }
+    },
+    "2/bellman-witness/16": {
+      "solve_rates": {
+        "official": {
+          "success": 0.7547709923664122,
+          "draws": 1048,
+          "mean_tokens": 3437.414122137405
+        },
+        "new": {
+          "success": 0.7614503816793893,
+          "draws": 3144,
+          "mean_tokens": 3388.1978371501273
+        },
+        "pooled": {
+          "success": 0.759780534351145,
+          "draws": 4192,
+          "mean_tokens": 3400.5019083969464
+        }
+      },
+      "training_seconds": 6962.552220400423,
+      "measured_cost": {
+        "rollout_tokens": 7458939.0,
+        "estimator/branch_tokens": 2320730.0,
+        "estimator/reader_seconds": 80.10304689407349,
+        "estimator/reader_prefill_tokens": 4492742.0,
+        "estimator/reader_flops": 3.266785397912371e+16,
+        "estimator/divergent_reader_flops": 3.266785397912371e+16,
+        "estimator/divergent_prefill_tokens": 4492742.0
+      }
+    },
+    "2/conditional/16": {
+      "solve_rates": {
+        "official": {
+          "success": 0.7700381679389313,
+          "draws": 1048,
+          "mean_tokens": 3380.6374045801526
+        },
+        "new": {
+          "success": 0.7694020356234097,
+          "draws": 3144,
+          "mean_tokens": 3374.023854961832
+        },
+        "pooled": {
+          "success": 0.7695610687022901,
+          "draws": 4192,
+          "mean_tokens": 3375.6772423664124
+        }
+      },
+      "training_seconds": 7026.546905049472,
+      "measured_cost": {
+        "rollout_tokens": 7530704.0,
+        "estimator/branch_tokens": 2350390.0,
+        "estimator/reader_seconds": 77.754718542099,
+        "estimator/reader_prefill_tokens": 4505584.0,
+        "estimator/reader_flops": 3.27594469752832e+16,
+        "estimator/divergent_reader_flops": 3.27594469752832e+16,
+        "estimator/divergent_prefill_tokens": 4505584.0
+      }
+    },
+    "3/bellman-status/16": {
+      "solve_rates": {
+        "official": {
+          "success": 0.767175572519084,
+          "draws": 1048,
+          "mean_tokens": 3323.6498091603053
+        },
+        "new": {
+          "success": 0.7659033078880407,
+          "draws": 3144,
+          "mean_tokens": 3370.359096692112
+        },
+        "pooled": {
+          "success": 0.7662213740458015,
+          "draws": 4192,
+          "mean_tokens": 3358.6817748091603
+        }
+      },
+      "training_seconds": 7144.633594678016,
+      "measured_cost": {
+        "rollout_tokens": 8507247.0,
+        "estimator/branch_tokens": 2491344.0,
+        "estimator/reader_seconds": 4.220405802130699,
+        "estimator/reader_prefill_tokens": 0.0,
+        "estimator/reader_flops": 0.0,
+        "estimator/divergent_reader_flops": 0.0,
+        "estimator/divergent_prefill_tokens": 0.0
+      }
+    },
+    "3/ordinary/16": {
+      "solve_rates": {
+        "official": {
+          "success": 0.7824427480916031,
+          "draws": 1048,
+          "mean_tokens": 3468.1202290076335
+        },
+        "new": {
+          "success": 0.7760814249363868,
+          "draws": 3144,
+          "mean_tokens": 3478.9103053435115
+        },
+        "pooled": {
+          "success": 0.7776717557251909,
+          "draws": 4192,
+          "mean_tokens": 3476.212786259542
+        }
+      },
+      "training_seconds": 6496.58553925599,
+      "measured_cost": {
+        "rollout_tokens": 8565079.0,
+        "estimator/branch_tokens": 0.0
+      }
+    },
+    "3/bellman-witness/16": {
+      "solve_rates": {
+        "official": {
+          "success": 0.7604961832061069,
+          "draws": 1048,
+          "mean_tokens": 3348.4551526717555
+        },
+        "new": {
+          "success": 0.7430025445292621,
+          "draws": 3144,
+          "mean_tokens": 3293.8107506361325
+        },
+        "pooled": {
+          "success": 0.7473759541984732,
+          "draws": 4192,
+          "mean_tokens": 3307.4718511450383
+        }
+      },
+      "training_seconds": 7199.302481611259,
+      "measured_cost": {
+        "rollout_tokens": 8321664.0,
+        "estimator/branch_tokens": 2483316.0,
+        "estimator/reader_seconds": 84.63124346733093,
+        "estimator/reader_prefill_tokens": 4915038.0,
+        "estimator/reader_flops": 3.57501803429888e+16,
+        "estimator/divergent_reader_flops": 3.57501803429888e+16,
+        "estimator/divergent_prefill_tokens": 4915038.0
+      }
+    },
+    "3/conditional/16": {
+      "solve_rates": {
+        "official": {
+          "success": 0.7471374045801527,
+          "draws": 1048,
+          "mean_tokens": 2949.320610687023
+        },
+        "new": {
+          "success": 0.732824427480916,
+          "draws": 3144,
+          "mean_tokens": 3022.610050890585
+        },
+        "pooled": {
+          "success": 0.7364026717557252,
+          "draws": 4192,
+          "mean_tokens": 3004.2876908396947
+        }
+      },
+      "training_seconds": 7085.363255350618,
+      "measured_cost": {
+        "rollout_tokens": 8007967.0,
+        "estimator/branch_tokens": 2416127.0,
+        "estimator/reader_seconds": 81.1890823841095,
+        "estimator/reader_prefill_tokens": 4677332.0,
+        "estimator/reader_flops": 3.401924275601408e+16,
+        "estimator/divergent_reader_flops": 3.401924275601408e+16,
+        "estimator/divergent_prefill_tokens": 4677332.0
+      }
+    }
+  }
+}

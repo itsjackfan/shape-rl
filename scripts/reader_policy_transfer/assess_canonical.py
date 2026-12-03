@@ -25,7 +25,9 @@ jobs = dict(line.split() for line in train_jobs)
 records = {}
 for seed in seeds:
     for name in controls:
-        records[seed, name, '16'] = old['arms'][f'{seed}/{name}/16']
+        archived = old['arms'][f'{seed}/{name}/16']
+        records[seed, name, '16'] = {key: value for key, value in archived.items()
+                                     if key != 'measured_cost'}
     run = outputs / 'local-credit' / f'bellman-conditional-s{seed}'
     dest = here / 'canonical' / f'seed-{seed}/step-16'
     records[seed, 'conditional', '16'] = dict(

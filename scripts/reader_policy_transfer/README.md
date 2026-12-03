@@ -14,6 +14,29 @@ correction acts on tokens 256–767. It uses grades already available
 during training and carries no interpretation as a prefix probability.
 [Fit](fit.json) · [Production change](conditional-reader.patch)
 
+## Sixteen-update policy test
+
+After 16 live updates, the conditional rule gained 2.77 points in seed two
+and lost 4.13 in seed three against ordinary GRPO. Across 262 questions,
+two training seeds, and 16 draws per question, the mean was −0.68 points
+[−1.78, 0.42]. Against stopping status, the mean was −0.42
+[−1.50, 0.64]. The independent twelve-draw block reproduced the seed
+split. [Canonical results](canonical-results.json)
+
+In seed three, correct answers by token 2304 increased by 1.96 points
+while later correct answers fell by 6.08 points versus ordinary GRPO.
+Seed two showed the opposite timing pattern. These are differences in
+when the trained policies solved the problems. [Timing](canonical-timing.json)
+
+The frozen correction also added 0.00 [−2.20, 2.20] points of branch
+choice value over stopping status on 91 held-out DAPO questions. The
+DAPO refit selected a zero weight. The frozen readout favored branches
+with earlier success and lost the same amount in later success on
+this panel. Separate scalar calibration improved early gap prediction
+and worsened eventual gap prediction on the same reporting questions.
+[DAPO transfer](dapo-transfer-results.json) · [DAPO timing](dapo-timing.json) ·
+[Timing calibration](dapo-timing-calibration.json)
+
 ## Reproduction on FASRC
 
 The run root is
@@ -41,5 +64,5 @@ existing actor and its archived inputs.
   added −0.02 [−0.45, 0.43] points over status when observed grades tied.
   [Grade-tie results](grade-tie-results.json)
 
-The [prospective protocol](canonical_protocol.json) compares two live
-16-update runs with archived ordinary GRPO and stopping-status actors.
+The [frozen protocol](canonical_protocol.json) specifies the live
+16-update comparison with the archived controls.

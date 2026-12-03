@@ -1,0 +1,195 @@
+{
+  "fit": {
+    "slope": 0.0,
+    "unconstrained": -0.7195843398967866,
+    "projection": [
+      -0.023052783196185367,
+      -0.01628635968160335,
+      0.030321241182992006,
+      0.004630730877672802,
+      0.03188877550267234,
+      -0.012603073274127262
+    ],
+    "status_coefficients": [
+      -0.03562558399048945,
+      0.10429324712440136,
+      -0.05968642935076923,
+      0.003689709451542667,
+      0.018245967387201113,
+      -0.017204590912327285
+    ],
+    "training_questions": 96
+  },
+  "report_questions": 91,
+  "reference_tokens": 7271077,
+  "panels": {
+    "all": {
+      "questions": 91,
+      "two_draw_choice_pp_over_tie": [
+        1.510989010989011,
+        -0.5494505494505495,
+        3.708791208791209
+      ],
+      "calibrated_hidden_minus_calibrated_status": {
+        "choice_pp": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "gap_mse_reduction": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "deployed_refit_minus_status": {
+        "choice_pp": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "gap_mse_reduction": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "deployed_frozen_minus_status": {
+        "choice_pp": [
+          0.0,
+          -2.197802197802198,
+          2.197802197802198
+        ],
+        "gap_mse_reduction": [
+          -0.0007426554043654668,
+          -0.006130458651107162,
+          0.0046314793061385355
+        ]
+      },
+      "deployed_refit_minus_frozen": {
+        "choice_pp": [
+          0.0,
+          -2.197802197802198,
+          2.197802197802198
+        ],
+        "gap_mse_reduction": [
+          0.0007426554043654668,
+          -0.004631479306138537,
+          0.0061304586511071605
+        ]
+      }
+    },
+    "both_live2304": {
+      "questions": 44,
+      "two_draw_choice_pp_over_tie": [
+        2.5568181818181817,
+        -0.8522727272727273,
+        6.25
+      ],
+      "calibrated_hidden_minus_calibrated_status": {
+        "choice_pp": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "gap_mse_reduction": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "deployed_refit_minus_status": {
+        "choice_pp": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "gap_mse_reduction": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "deployed_frozen_minus_status": {
+        "choice_pp": [
+          -0.2840909090909091,
+          -4.829545454545454,
+          3.977272727272727
+        ],
+        "gap_mse_reduction": [
+          -0.006163874138941931,
+          -0.015205764317002431,
+          0.0013765449675501248
+        ]
+      },
+      "deployed_refit_minus_frozen": {
+        "choice_pp": [
+          0.2840909090909091,
+          -3.977272727272727,
+          4.829545454545454
+        ],
+        "gap_mse_reduction": [
+          0.006163874138941931,
+          -0.0013765449675501261,
+          0.01520576431700243
+        ]
+      }
+    },
+    "same_observed_grade": {
+      "questions": 40,
+      "two_draw_choice_pp_over_tie": [
+        -0.625,
+        -1.875,
+        0.0
+      ],
+      "calibrated_hidden_minus_calibrated_status": {
+        "choice_pp": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "gap_mse_reduction": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "deployed_refit_minus_status": {
+        "choice_pp": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "gap_mse_reduction": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "deployed_frozen_minus_status": {
+        "choice_pp": [
+          0.3125,
+          -0.9375,
+          1.875
+        ],
+        "gap_mse_reduction": [
+          0.00020263532414083497,
+          -0.003109195495386664,
+          0.004632751400003556
+        ]
+      },
+      "deployed_refit_minus_frozen": {
+        "choice_pp": [
+          -0.3125,
+          -1.875,
+          0.9375
+        ],
+        "gap_mse_reduction": [
+          -0.00020263532414083497,
+          -0.00463275140000356,
+          0.003109195495386661
+        ]
+      }
+    }
+  }
+}
