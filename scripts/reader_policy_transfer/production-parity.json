@@ -1,0 +1,22 @@
+{
+  "0-0": {
+    "rows": 25,
+    "maximum_initial_difference": 2.9802322387695312e-08,
+    "maximum_suffix_coefficient_difference": 1.1641532182693481e-10
+  },
+  "0-1": {
+    "rows": 43,
+    "maximum_initial_difference": 5.960464477539063e-08,
+    "maximum_suffix_coefficient_difference": 1.1641532182693481e-10
+  },
+  "1-0": {
+    "rows": 34,
+    "maximum_initial_difference": 5.960464477539063e-08,
+    "maximum_suffix_coefficient_difference": 1.0186340659856796e-10
+  },
+  "1-1": {
+    "rows": 40,
+    "maximum_initial_difference": 5.960464477539063e-08,
+    "maximum_suffix_coefficient_difference": 1.4551915228366852e-10
+  }
+}

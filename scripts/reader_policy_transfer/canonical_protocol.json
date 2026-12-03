@@ -1,0 +1,11 @@
+{
+  "question": "Does the frozen correction using hidden states improve sampled solves after 16 live GRPO updates over the same stopping-status correction?",
+  "candidate": "Same witness and calibration as the original actor. Replace only the raw hidden-state gap by its frozen 0.748-scaled residual given final factual reward, the other seven rewards, and observed absorption. Keep the original shared-prefix component and status gap.",
+  "seeds": [2, 3],
+  "training": "Qwen3.5-4B, same filtered MATH/GSM8K actor mix, first-box reward, 16 updates, two H200s, G=8, 16 questions/update, 16384-token cap, same initial policy and optimizer as archived matched controls.",
+  "comparators": ["bellman-status", "ordinary", "bellman-witness"],
+  "primary": "Candidate minus matched status after 16 updates on the canonical 262 questions, official four paired draws. Report each seed and their fixed equal-weight average.",
+  "secondary": "Same draws against ordinary GRPO and unadjusted witness. Also report the previously frozen independent twelve and pooled sixteen for all contrasts, block results, prompt-cluster intervals conditional on the training seeds, and measured training/generation costs.",
+  "cost": "Expected about 8.4 H200-hours total for two actors, plus up to 2.5 H200-hours for matched draws. Scheduled limits three hours per two-GPU actor and 75 minutes per single-GPU evaluation. Already scored controls are reused.",
+  "clock": "Save time-based checkpoints as before. A time-matched follow-up may evaluate the closest checkpoint chosen from saved cumulative update time alone."
+}

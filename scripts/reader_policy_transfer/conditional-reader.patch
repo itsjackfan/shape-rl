@@ -1,0 +1,81 @@
+--- a/src/shape_rl/bellman_divergence.py
++++ b/src/shape_rl/bellman_divergence.py
+@@ -10,19 +10,31 @@
+ class BellmanDivergence(WitnessDivergence):
+     """Mix the frozen witnessed value with already sampled absorption at token 2304."""
+
+-    def __init__(self, bellman_fit, status_only=False, **kwargs):
++    def __init__(self, bellman_fit, status_only=False, conditional_fit=None, **kwargs):
+         super().__init__(**kwargs)
+         self.alpha = json.loads(Path(bellman_fit).read_text())['fits']['status']['alpha']
+         models = json.loads(Path(kwargs['scalar_model']).read_text())['models']
+         self.live_status = models['2048']['status'][0]
+         self.initial_status = models['512']['status'][0]
+         self.status_only = status_only
++        self.conditional_fit = None
++        if conditional_fit:
++            if status_only or not 0 <= self.alpha < 1:
++                raise ValueError('Conditional reader requires a nonzero witnessed weight')
++            self.conditional_fit = json.loads(Path(conditional_fit).read_text())
+         if self.mode != 'witness':
+             raise ValueError('Bellman credit requires witnessed initial values')
+
+     def _queries(self, rewards_N, G, local, obs, metadata, witnesses):
+         if not self.status_only:
+-            return super()._queries(rewards_N, G, local, obs, metadata, witnesses)
++            rows, queries, records = super()._queries(rewards_N, G, local, obs, metadata, witnesses)
++            if self.conditional_fit is not None:
++                focal_N = rewards_N.new_tensor(rows, dtype=torch.long) + local.start
++                factual_N = rewards_N[focal_N]
++                successes_N = rewards_N.reshape(-1, G).sum(dim=1)[focal_N // G]
++                peer_rate_N = (successes_N - factual_N) / (G - 1)
++                obs['conditional_reward'] = (factual_N, peer_rate_N)
++            return rows, queries, records
+         rewards, lengths = rewards_N.tolist(), metadata[:, 1].tolist()
+         rows = []
+         for record in obs['paired_replay']['rows']:
+@@ -45,7 +57,26 @@
+         initial_NC = targets_NC.new_full(targets_NC.shape, self.initial_status)
+         if not self.status_only:
+             initial_NC = super()._values(obs, rows, local, margins)
++        if self.conditional_fit is not None:
++            absorbed_NC = targets_NC.new_tensor(
++                [[side['absorbed'] for side in records[row]['outcomes']] for row in rows]
++            ).reshape(-1, 2)
++            initial_NC = self._conditional_initial(obs, initial_NC, targets_NC, absorbed_NC)
+         values_NC = (1 - self.alpha) * initial_NC + self.alpha * targets_NC
+         obs['paired_replay']['bellman'] = dict(alpha=self.alpha, status_only=self.status_only,
+             live_status=self.live_status, initial_values=initial_NC.cpu(), targets=targets_NC.cpu())
+         return values_NC
++
++    def _conditional_initial(self, obs, initial_NC, targets_NC, absorbed_NC):
++        """Encode a signed credit correction as a difference on the original scale."""
++        factual_N, peer_rate_N = obs['conditional_reward']
++        status_gap_N = self.alpha * (targets_NC[:, 0] - targets_NC[:, 1])
++        base_NF = torch.stack((
++            torch.ones_like(status_gap_N), factual_N.to(status_gap_N), peer_rate_N.to(status_gap_N),
++            status_gap_N, *absorbed_NC.unbind(dim=1),
++        ), dim=1)
++        fit = self.conditional_fit
++        hidden_gap_N = (1 - self.alpha) * (initial_NC[:, 0] - initial_NC[:, 1])
++        correction_N = fit['slope'] * (hidden_gap_N - base_NF @ base_NF.new_tensor(fit['projection']))
++        offset_N = correction_N / (2 * (1 - self.alpha))
++        return torch.stack((.5 + offset_N, .5 - offset_N), dim=1)
+--- a/configs/objective/bellman_divergence.yaml
++++ b/configs/objective/bellman_divergence.yaml
+@@ -3,3 +3,4 @@
+   _target_: shape_rl.bellman_divergence.BellmanDivergence
+   bellman_fit: ???
+   status_only: false
++  conditional_fit: null
+--- a/src/shape_rl/data.py
++++ b/src/shape_rl/data.py
+@@ -244,6 +244,8 @@
+             keys = ["fit", "scalar_model", "reader_plan"]
+             if cfg.objective.estimator.get("bellman_fit"):
+                 keys.append("bellman_fit")
++            if cfg.objective.estimator.get("conditional_fit"):
++                keys.append("conditional_fit")
+             for key in keys:
+                 artifact = Path(cfg.objective.estimator[key]).resolve()
+                 readout_identity[f"divergent_{key}"] = str(artifact)
