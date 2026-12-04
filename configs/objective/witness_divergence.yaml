@@ -1,0 +1,8 @@
+defaults: [paired_control, _self_]
+estimator:
+  _target_: shape_rl.witness_divergence.WitnessDivergence
+  checkpoint: null
+  stop_only: true
+  scalar_model: ???
+  reader_plan: ???
+  mode: witness

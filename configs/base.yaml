@@ -2,7 +2,7 @@ exp: ${git_branch:}  # Keep the experiment name across job restarts.
 ablation: ???
 code: null  # When set, a restart must match this source hash.
 output_root: ${oc.env:SHAPE_RL_OUTPUT_ROOT,outputs}
-log_path: EXPERIMENT_LOG.md
+log_path: experiments.tsv
 seed: 0
 wandb:
   project: cs2823r-shape-rl

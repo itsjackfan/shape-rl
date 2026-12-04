@@ -191,12 +191,49 @@ class ShapeTrainer(GRPOTrainer):
                 handles = self._layer_stats.attach(attention_mask, input_ids.shape[1] - logits_to_keep)
                 self._repr_pending, self._repr_collect = False, True
         try:
-            return super()._get_per_token_logps_and_entropies(
+            result = super()._get_per_token_logps_and_entropies(
                 model, input_ids, attention_mask, logits_to_keep, batch_size, **kw
             )
+            if getattr(self, "_capture_paired_logps", False):
+                self._paired_logps = result[0]
+            return result
         finally:
             for h in handles:
                 h.remove()
+
+    def _compute_loss(self, model, inputs):
+        if "paired_coefficient" not in inputs:
+            return super()._compute_loss(model, inputs)
+        from shape_rl.paired_credit import prefix_loss
+
+        accumulation = self.current_gradient_accumulation_steps if self.model.training else 1
+        fork_loss = self._paired_suffix_loss(model, inputs, accumulation)
+        self._capture_paired_logps = True
+        self._paired_logps = None
+        try:
+            loss = super()._compute_loss(model, inputs)
+            mask = inputs["completion_mask"] * inputs.get("tool_mask", 1)
+            loss = loss + prefix_loss(self._paired_logps, inputs["paired_coefficient"], mask, accumulation)
+            if "paired_suffix_ids" in inputs:
+                from shape_rl.paired_suffix import suffix_loss
+                loss = loss + suffix_loss(self._paired_logps, inputs["paired_suffix_lengths"][:, 0],
+                                          inputs["paired_suffix_coefficients"][:, 0], accumulation)
+            return loss + fork_loss
+        finally:
+            self._capture_paired_logps = False
+            self._paired_logps = None
+
+    def _paired_suffix_loss(self, model, inputs, accumulation):
+        if "paired_suffix_ids" not in inputs:
+            return 0.
+        from shape_rl.paired_suffix import suffix_loss
+
+        width = int(inputs["paired_suffix_mask"].sum(1).max())
+        ids = torch.cat((inputs["prompt_ids"], inputs["paired_suffix_ids"][:, :width]), dim=1)
+        mask = torch.cat((inputs["prompt_mask"], inputs["paired_suffix_mask"][:, :width]), dim=1)
+        logps, _, _ = self._get_per_token_logps_and_entropies(model, ids, mask, width)
+        return suffix_loss(logps, inputs["paired_suffix_lengths"][:, 1],
+                           inputs["paired_suffix_coefficients"][:, 1], accumulation)
 
     def _generate(self, prompts):
         start = time.perf_counter()
@@ -446,7 +483,12 @@ class ShapeTrainer(GRPOTrainer):
             obs["sample_positions"] = []
         self.estimator.train(mode == "train")
         adv = self.estimator(rewards_N, G, slice(p * n, (p + 1) * n), obs)
+        if "paired_coefficient" in obs:
+            out["paired_coefficient"] = obs["paired_coefficient"]
+        out.update({key: value for key, value in obs.items() if key.startswith("paired_suffix_")})
         assert adv.shape[0] == n and (adv.dim() == 1 or adv.shape[1] == out["completion_ids"].shape[1]), adv.shape
+        if mode == "train" and self.diag.get("credit_replay"):
+            self._record_credit_update(obs, adv)
         self._log_stretches(out, adv, obs.get("sample_positions"))
         # The completion log has one advantage per try, including when the loss uses one per token.
         m = out["completion_mask"].float() * out.get("tool_mask", 1)
@@ -459,6 +501,35 @@ class ShapeTrainer(GRPOTrainer):
             self._metrics[mode][f"estimator/{k}"].append(
                 self.accelerator.gather(torch.tensor([float(v)], device=self.accelerator.device)).mean().item())
         return adv
+
+    def _record_credit_update(self, obs, advantage):
+        """Save coefficients on each batch and the first update's tokens for replay on the base actor."""
+        step = self.state.global_step + 1
+        folder = Path(self.args.output_dir) / "credit_replay"
+        folder.mkdir(exist_ok=True)
+        mask = obs["completion_mask"]
+        length = mask.sum(1).clamp(min=1)
+        plain = obs["plain"].float().reshape(-1, 1)
+        local = advantage.float().view(len(length), -1)
+        weight = (obs["try_weights"].float() / length)[:, None] * mask
+        a, b = local * weight, plain * weight
+        if "paired_coefficient" in obs:
+            prefix = mask.clone()
+            prefix[:, 256:] = 0
+            correction = obs["paired_coefficient"] / prefix.sum(1).clamp_min(1)
+            a = a + correction[:, None] * prefix
+        stats = torch.stack((a.square().sum(1), b.square().sum(1), (a*b).sum(1),
+                             a.abs().sum(1), b.abs().sum(1), (a.abs()*(a*b < 0)).sum(1)), dim=1)
+        stem = folder / f"step-{step}-rank-{obs['rank']}"
+        record = dict(prompt=obs["prompt_keys"], moments=stats.detach().cpu(),
+                      length=length.detach().cpu(), importance=obs["try_weights"].detach().cpu())
+        if step == 1:
+            for name in ("prompt_ids", "prompt_mask", "completion_ids", "completion_mask", "plain"):
+                record[name] = obs[name].detach().cpu()
+            record["advantage"] = advantage.detach().cpu()
+        if "paired_replay" in obs:
+            record["paired"] = obs["paired_replay"]
+        torch.save(record, stem.with_suffix(".pt"))
 
 
     def _fresh_inputs(self, inputs, round_):

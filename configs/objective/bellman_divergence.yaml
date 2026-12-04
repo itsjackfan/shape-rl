@@ -1,0 +1,5 @@
+defaults: [witness_divergence, _self_]
+estimator:
+  _target_: shape_rl.bellman_divergence.BellmanDivergence
+  bellman_fit: ???
+  status_only: false

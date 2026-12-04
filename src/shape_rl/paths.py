@@ -1,5 +1,7 @@
 """Resolve run directories and check that the requested configuration can start or resume there."""
 
+import csv
+from datetime import datetime
 import hashlib
 import os
 import subprocess
@@ -70,8 +72,17 @@ def last_complete_checkpoint(out) -> str | None:
 
 
 def check_logged(log_path, exp: str, ablation: str):
-    """Require a bullet containing the ablation name followed by a colon under the experiment's heading."""
-    text = Path(log_path).read_text() if Path(log_path).exists() else ""
+    """Read the run registry or a historical Markdown run log."""
+    path = Path(log_path)
+    text = path.read_text() if path.is_file() else ""
+    if path.suffix == ".tsv":
+        for row in csv.DictReader(text.splitlines(), delimiter="\t"):
+            if (row["experiment"], row["ablation"]) != (exp, ablation) or not row["purpose"].strip():
+                continue
+            datetime.strptime(row["recorded_at"], "%Y-%m-%d %H:%M")
+            return
+        raise RuntimeError(f"Record the experiment, ablation, timestamp and purpose for {exp}/{ablation} in {path}")
+
     sections = ("\n" + text).split("\n## ")
     section = next((s for s in sections if s.split()[:1] == [exp]), "")
     if not any(line.startswith("- ") and f" {ablation}:" in line for line in section.splitlines()):

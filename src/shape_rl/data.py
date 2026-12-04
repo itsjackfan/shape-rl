@@ -12,9 +12,20 @@ from shape_rl import paths
 
 MATH_PROMPT = "{q}\nPlease reason step by step, and put your final answer within \\boxed{{}}."
 
+# The source solution boxes both tangent radii; last-box extraction dropped the first.
+# DigitalLearningGmbH/MATH-lighteval, revision 0530c78699ea5e8eb5530600900e1f328b48acad,
+# data/train-00000-of-00001.parquet, problem beginning "In the complex plane, the graph of $|z - 3|".
+REFERENCE_ERRATA = {"40cfc2dc6301ac06": ("9", "1,9")}
+
 
 def prompt_id(messages) -> str:
     return hashlib.sha1(messages[-1]["content"].encode()).hexdigest()[:16]
+
+
+def correct_reference_answer(prompt_key: str, answer: str | None) -> str | None:
+    """Apply source-verified extraction errata without changing unrelated or already corrected answers."""
+    old, corrected = REFERENCE_ERRATA.get(prompt_key, (None, None))
+    return corrected if answer == old else answer
 
 
 def split_of(pid: str, split) -> str:
@@ -41,12 +52,14 @@ def gsm8k(split="train"):
 
 
 def math(split="train"):
-    """Use the last boxed answer as the reference and drop solutions with a missing or empty answer."""
+    """Extract the last box, apply verified source errata, and drop missing or empty answers."""
     import datasets
     from shape_rl.rewards import last_boxed
 
     ds = datasets.load_dataset("DigitalLearningGmbH/MATH-lighteval", split=split)
-    ds = ds.map(lambda x: {"prompt": _chat(x["problem"]), "answer": last_boxed(x["solution"]), "suite": "math"},
+    ds = ds.map(lambda x: {"prompt": _chat(x["problem"]),
+                          "answer": correct_reference_answer(prompt_id(_chat(x["problem"])),
+                                                             last_boxed(x["solution"])), "suite": "math"},
                 remove_columns=ds.column_names)
     return ds.filter(lambda x: bool(x["answer"]))
 
@@ -221,7 +234,40 @@ class ReaderExclusions:
         from credit import kernels
 
         readout_identity = {}
-        if not is_sampled_credit(cfg):
+        if is_hidden_credit(cfg):
+            hidden = Path(cfg.objective.estimator.checkpoint).resolve()
+            readout_identity = dict(hidden_checkpoint=str(hidden), hidden_checkpoint_sha256=file_sha256(hidden))
+            if cfg.objective.estimator.get("sparse_calibration"):
+                calibration = Path(cfg.objective.estimator.sparse_calibration).resolve()
+                readout_identity.update(sparse_calibration=str(calibration),
+                                        sparse_calibration_sha256=file_sha256(calibration))
+        elif OmegaConf.select(cfg, "objective.estimator._target_") == "shape_rl.paired_credit.PairedControl":
+            checkpoint = Path(cfg.objective.estimator.checkpoint).resolve()
+            fit = Path(cfg.objective.estimator.fit).resolve()
+            readout_identity = dict(paired_checkpoint=str(checkpoint), paired_checkpoint_sha256=file_sha256(checkpoint),
+                                    paired_fit=str(fit), paired_fit_sha256=file_sha256(fit))
+        elif OmegaConf.select(cfg, "objective.estimator._target_") == "shape_rl.early_control.EarlyControl":
+            fit = Path(cfg.objective.estimator.fit).resolve()
+            calibration = Path(cfg.objective.estimator.calibration).resolve()
+            readout_identity = dict(early_fit=str(fit), early_fit_sha256=file_sha256(fit),
+                                    early_calibration=str(calibration), early_calibration_sha256=file_sha256(calibration))
+        elif OmegaConf.select(cfg, "objective.estimator._target_") in (
+            "shape_rl.witness_divergence.WitnessDivergence", "shape_rl.bellman_divergence.BellmanDivergence"
+        ):
+            keys = ["fit", "scalar_model", "reader_plan"]
+            if cfg.objective.estimator.get("bellman_fit"):
+                keys.append("bellman_fit")
+            if cfg.objective.estimator.get("native_model"):
+                keys.append("native_model")
+                readout_identity["divergent_native_head"] = cfg.objective.estimator.get("native_head", "future")
+            for key in keys:
+                artifact = Path(cfg.objective.estimator[key]).resolve()
+                readout_identity[f"divergent_{key}"] = str(artifact)
+                readout_identity[f"divergent_{key}_sha256"] = file_sha256(artifact)
+        elif OmegaConf.select(cfg, "objective.estimator._target_") == "shape_rl.dense_divergence.DenseDivergence":
+            fit = Path(cfg.objective.estimator.fit).resolve()
+            readout_identity = dict(dense_divergence_fit=str(fit), dense_divergence_fit_sha256=file_sha256(fit))
+        elif not is_sampled_credit(cfg):
             readout = Path(cfg.objective.estimator.readout).resolve()
             digest = file_sha256(readout)
             if cfg.get("readout_sha256") != digest:
@@ -267,7 +313,8 @@ class ReaderExclusions:
         candidates = answer_diverse_candidates(cache, split, pool)
         left, provenance = self.split(pool, candidates, split)
         rows = datasets.Dataset.from_list([
-            {"prompt": _chat(r.text), "answer": str(r.answer), "suite": "math", "prompt_id": r.prompt_id,
+            {"prompt": _chat(r.text), "answer": correct_reference_answer(r.prompt_id, str(r.answer)),
+             "suite": "math", "prompt_id": r.prompt_id,
              "group": int(r.group)} for r in left.itertuples()
         ])
         rows.info.description = json.dumps(provenance, sort_keys=True)
@@ -281,7 +328,17 @@ def answer_diverse(cache, reader_training_list, reader_checkpoint, split="train"
 
 
 def is_sampled_credit(cfg):
-    return OmegaConf.select(cfg, "objective.estimator._target_") == "shape_rl.advantage.SampledStep"
+    return OmegaConf.select(cfg, "objective.estimator._target_") in (
+        "shape_rl.advantage.SampledStep", "shape_rl.advantage.SampledFirstCut",
+        "shape_rl.paired_credit.PairedControl", "shape_rl.early_control.EarlyControl",
+        "shape_rl.witness_divergence.WitnessDivergence",
+        "shape_rl.bellman_divergence.BellmanDivergence",
+        "shape_rl.dense_divergence.DenseDivergence",
+    )
+
+
+def is_hidden_credit(cfg):
+    return OmegaConf.select(cfg, "objective.estimator._target_") == "shape_rl.hidden_credit.HiddenStep"
 
 
 def is_pilot(cfg):
@@ -289,6 +346,7 @@ def is_pilot(cfg):
         "first_box_draws" in cfg.get("eval", {})
         or "answer_diverse" in (OmegaConf.select(cfg, "data.train") or {})
         or is_sampled_credit(cfg)
+        or is_hidden_credit(cfg)
         or OmegaConf.select(cfg, "objective.estimator._target_") == "shape_rl.advantage.ConservedStep"
     )
 
@@ -311,7 +369,7 @@ def pilot_reader(cfg):
         raise ValueError("step credit requires reader-disjoint prompts")
     source = cfg.data.train.answer_diverse
     if (
-        not is_sampled_credit(cfg)
+        not (is_sampled_credit(cfg) or is_hidden_credit(cfg))
         and Path(source.reader_checkpoint).resolve() != Path(cfg.objective.estimator.checkpoint).resolve()
     ):
         raise ValueError("data and estimator name different reader checkpoints")
@@ -348,7 +406,7 @@ def policy_reader_identity(cfg, reader, config_path, checkpoint, *, training=Fal
     if identity is None or saved.get("reader_identity") != identity:
         raise ValueError("policy reader identity differs or was never recorded")
     estimator = cfg.objective.estimator
-    keys = estimator.keys() if is_sampled_credit(cfg) else ("weight", "window", "clip")
+    keys = estimator.keys() if is_sampled_credit(cfg) or is_hidden_credit(cfg) else ("weight", "window", "clip")
     for key in keys:
         if not training and OmegaConf.is_missing(estimator, key):
             continue

@@ -1,0 +1,13 @@
+defaults: [grpo, _self_]
+estimator:
+  _target_: shape_rl.allocated_credit.AllocatedControl
+  deployment: ???
+  arm: geometry
+  fit: ???
+  base_model: ${model.path}
+  branch_seed: 71
+rewards:
+  correctness:
+    _target_: shape_rl.rewards.FirstBoxCorrectness
+trl:
+  mask_truncated_completions: false

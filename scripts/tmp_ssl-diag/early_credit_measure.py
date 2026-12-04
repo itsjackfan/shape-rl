@@ -124,8 +124,8 @@ def plan(row, tokenizer, stops, config):
 class _Problem:
     """Hold pending draws for one problem under an exclusive file lock until the record is complete."""
 
-    def __init__(self, row, tokenizer, stops, config, records_dir, lock_scope):
-        record = plan(row, tokenizer, stops, config)
+    def __init__(self, row, tokenizer, stops, config, records_dir, lock_scope, planner=plan):
+        record = planner(row, tokenizer, stops, config)
         record["identity"] = _digest(record)
         pid = record["prompt_id"]
         self._path = records_dir / pid[:2] / f"{pid}.json.gz"
@@ -200,7 +200,8 @@ class _Problem:
         return self._record
 
 
-def measure(rows, *, tokenizer, stops, engine, config, records_dir, publish, problems_in_flight):
+def measure(rows, *, tokenizer, stops, engine, config, records_dir, publish, problems_in_flight,
+            planner=plan):
     """Yield complete records as draws finish, releasing each problem's lock after publication.
     A restart reuses a matching complete record. Unpublished draws repeat with the same seeds.
     """
@@ -213,7 +214,7 @@ def measure(rows, *, tokenizer, stops, engine, config, records_dir, publish, pro
         while True:
             while free and (row := next(rows, None)) is not None:
                 slot = free[-1]
-                problem = _Problem(row, tokenizer, stops, config, records_dir, slot)
+                problem = _Problem(row, tokenizer, stops, config, records_dir, slot, planner)
                 ready = problem.start(engine, publish)
                 if ready is None:
                     active[row["prompt_id"]] = problem, free.pop()

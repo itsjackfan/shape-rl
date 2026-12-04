@@ -1,0 +1,18 @@
+defaults: [grpo, _self_]
+estimator:
+  _target_: shape_rl.hidden_credit.HiddenStep
+  checkpoint: ???
+  base_model: null  # Use the exact frozen snapshot recorded by the reader.
+  weight: 1.0
+  sparse_calibration: null
+  sparse_mode: greedy
+  branch_seed: 71
+  boundary_rule: paragraph
+  grid: 512
+  target: 1024
+  window: 256
+rewards:
+  correctness:
+    _target_: shape_rl.rewards.FirstBoxCorrectness
+trl:
+  mask_truncated_completions: false

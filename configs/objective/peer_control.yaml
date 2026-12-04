@@ -1,0 +1,14 @@
+defaults: [grpo, _self_]
+estimator:
+  _target_: shape_rl.early_control.PeerPosteriorControl
+  deployment: ???
+  arm: geometry
+  branch_seed: 71
+  audit_seed: 93017
+  audit_probability: 0.5
+  reader_batch_size: 1
+rewards:
+  correctness:
+    _target_: shape_rl.rewards.FirstBoxCorrectness
+trl:
+  mask_truncated_completions: false

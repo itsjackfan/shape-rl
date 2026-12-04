@@ -40,7 +40,7 @@ def last_boxed(text: str) -> str | None:
 
 @lru_cache(maxsize=1 << 16)
 def _match(gold: str, pred: str) -> bool:
-    return verify(parse(f"${gold}$"), parse(f"${pred}$"))
+    return verify(parse(f"${gold}$"), parse(f"${pred}$"), allow_set_relation_comp=True)
 
 
 def grade(text: str, finished: bool, gold: str) -> int:

@@ -1,0 +1,4 @@
+defaults: [paired_control, _self_]
+estimator:
+  _target_: shape_rl.paired_suffix.PairedSuffix
+  stop_only: true

@@ -1,0 +1,14 @@
+defaults: [grpo, _self_]
+estimator:
+  _target_: shape_rl.witness_credit.WitnessCredit
+  fit: ???
+  scalar_model: ???
+  base_model: ${model.path}
+  mode: witness
+  group_mode: homogeneous
+  branch_seed: 71
+rewards:
+  correctness:
+    _target_: shape_rl.rewards.FirstBoxCorrectness
+trl:
+  mask_truncated_completions: false

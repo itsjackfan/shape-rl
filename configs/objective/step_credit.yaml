@@ -6,8 +6,8 @@ estimator:
   # Limit the peak absolute correction before applying weight or dividing by the group reward spread.
   # Rescale all corrections in a try together to keep their sum zero.
   clip: null
-  checkpoint: /n/netscratch/kempner_krajan_lab/Lab/kzheng/shape-rl/outputs/ssl-diag/anscat/adapter/runs_iter/ext_spr_s1/update_1800.pt
-  readout: /n/netscratch/kempner_krajan_lab/Lab/kzheng/shape-rl/outputs/ssl-diag/anscat/adapter/v2/readout0.pt
+  checkpoint: ${oc.env:SHAPE_RL_CUE_CHECKPOINT,null}
+  readout: ${oc.env:SHAPE_RL_CUE_READOUT,null}
 rewards:
   correctness:
     _target_: shape_rl.rewards.FirstBoxCorrectness

@@ -191,3 +191,50 @@ def sampled_metrics(adv_nT, plain_n, mask_nT, support_nT, boxes, try_weights_n, 
         "try_weight_effective_samples": float(weight_sum.square() / weight_square.clamp(min=1e-30)),
     }
     return metrics
+
+
+def first_cut_coefficients(plain_n, std_n, mask_nT, root_n, child_n, rewards_n, eligible_n):
+    """Center two raw TD coefficients over valid tokens, then restore the ordinary response mean."""
+    early_n = (child_n - root_n) / (std_n + 1e-4)
+    late_n = (rewards_n - child_n) / (std_n + 1e-4)
+    raw_nT = late_n[:, None].expand_as(mask_nT).clone()
+    raw_nT[:, :256] = early_n[:, None]
+    raw_nT *= mask_nT
+    mean_n = raw_nT.sum(1) / mask_nT.sum(1).clamp_min(1)
+    return (plain_n[:, None] + (raw_nT - mean_n[:, None]) * eligible_n[:, None]) * mask_nT
+
+
+def save_first_cut(obs, first_row, group_size, draws, roots, children, rewards, std, eligible, advantage, seed):
+    """Save fresh grades, seed identities and coefficients; first-update replay holds exact token tensors."""
+    import hashlib
+    import json
+    import os
+    from pathlib import Path
+    from shape_rl.branches import point_seed
+
+    rows = []
+    mask = obs['completion_mask']
+    for i, raw in enumerate(draws):
+        prompt = obs['prompt_ids'][i][obs['prompt_mask'][i].bool()].tolist()
+        prefix = obs['completion_ids'][i, :256].tolist()
+        active = mask[i].bool()
+        coefficients = advantage[i][active]
+        rows.append(dict(
+            global_row=first_row + i, group=(first_row + i) // group_size,
+            prompt_id=obs['prompt_keys'][i], eligible=bool(eligible[i]), draws=raw,
+            seeds={t: point_seed(seed, obs['training_seed'], obs['step'], first_row + i, t) for t in raw},
+            prefix_sha256=hashlib.sha256(json.dumps([prompt, prefix]).encode()).hexdigest(),
+            root=float(roots[i]), child=float(children[i]), reward=float(rewards[i]),
+            std=float(std[i]), plain=float(obs['plain'][i]),
+            valid_early=int(mask[i, :256].sum()), valid_late=int(mask[i, 256:].sum()),
+            coefficient_min=float(coefficients.min()) if coefficients.numel() else None,
+            coefficient_max=float(coefficients.max()) if coefficients.numel() else None,
+        ))
+    folder = Path(obs['output_dir']) / 'first_cut_allocations'
+    folder.mkdir(exist_ok=True)
+    attempt = f"{os.getenv('SLURM_JOB_ID', 'local')}-{os.getenv('SLURM_RESTART_COUNT', '0')}"
+    path = folder / f"update-{obs['step'] + 1:05d}-rank-{obs['rank']}-{attempt}.json"
+    generation = obs['generation']
+    cap = generation.generation_kwargs.get('max_tokens', generation.max_completion_length)
+    with path.open('x') as handle:
+        json.dump(dict(update=obs['step'] + 1, rank=obs['rank'], horizon=cap, rows=rows), handle)

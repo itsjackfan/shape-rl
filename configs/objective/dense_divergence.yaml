@@ -1,0 +1,7 @@
+defaults: [paired_control, _self_]
+estimator:
+  _target_: shape_rl.dense_divergence.DenseDivergence
+  checkpoint: null
+  stop_only: true
+  draws: 8
+  dense_seed: 811

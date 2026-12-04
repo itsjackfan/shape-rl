@@ -1,0 +1,9 @@
+defaults: [grpo, _self_]
+estimator:
+  _target_: shape_rl.advantage.SampledFirstCut
+  branch_seed: 71
+rewards:
+  correctness:
+    _target_: shape_rl.rewards.FirstBoxCorrectness
+trl:
+  mask_truncated_completions: false

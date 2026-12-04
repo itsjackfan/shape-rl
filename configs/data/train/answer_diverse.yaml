@@ -1,5 +1,5 @@
 # @package data.train.answer_diverse
 _target_: shape_rl.data.answer_diverse
-cache: /n/netscratch/kempner_krajan_lab/Lab/kzheng/shape-rl/outputs/ssl-diag/anscat/cache
+cache: ${oc.env:SHAPE_RL_ANSWER_CACHE,null}
 reader_training_list: ???
 reader_checkpoint: ${objective.estimator.checkpoint}

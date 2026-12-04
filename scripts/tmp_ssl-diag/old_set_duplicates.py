@@ -2,7 +2,6 @@
 
 Usage: PYTHONPATH=src python old_set_duplicates.py --set comp OUT_JSON
 OUT_JSON=- prints the report. Thresholds list candidates, not exclusions.
-Development precedent: STATE.md, 2026-11-27 00:31. No scores or ranks are read.
 """
 import argparse
 import hashlib

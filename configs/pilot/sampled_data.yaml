@@ -5,8 +5,8 @@ wandb:
 data:
   train:
     answer_diverse:
-      reader_checkpoint: /n/netscratch/kempner_krajan_lab/Lab/kzheng/shape-rl/outputs/ssl-diag/anscat/adapter/runs_iter/half_ext_s1/update_1000.pt
-      reader_training_list: /n/netscratch/kempner_krajan_lab/Lab/kzheng/shape-rl/outputs/ssl-diag/anscat/adapter/diag/pilot_overlap/half_ext_s1/pilot_20261127/reader_1000.json
+      reader_checkpoint: ${oc.env:SHAPE_RL_PILOT_READER,null}
+      reader_training_list: ${oc.env:SHAPE_RL_PILOT_TRAINING_LIST,null}
 exclusion_list_sha256: 1b844ca9d61cdb6972ca35339109fa471f0b1e0b692b2ca2fd849cb32f2172ba
 train_ids_sha256: 2c2aa091421ce684ac95c990f7b0325220d0de316b384723dd3996750457a8fb
 val_ids_sha256: 4612fdb9437b2fb8acde1d4a861a16504cd07821128fc238d94aa7fab1229f6a

@@ -7,9 +7,11 @@ from pathlib import Path
 
 import hydra
 from accelerate import PartialState
+from accelerate.utils import broadcast_object_list
 from hydra.utils import instantiate
 from omegaconf import OmegaConf
 from trl import GRPOConfig
+from transformers import TrainerCallback
 
 from shape_rl import data, paths
 from shape_rl.advantage import ConservedStep
@@ -25,6 +27,22 @@ def grpo_kwargs(cfg) -> dict:
 
 def train_dataset(cfg):
     return data.filter_prompt_length(data.load_train(cfg.data.train), cfg.model, cfg.max_prompt_len)
+
+
+class ClockCheckpoint(TrainerCallback):
+    """Keep candidate policies around the comparator's cumulative logged update time."""
+
+    def __init__(self, target_seconds):
+        self.target_seconds = target_seconds
+
+    def on_log(self, args, state, control, logs=None, **kwargs):
+        if logs and "step_time" in logs:
+            total = sum(row.get("step_time", 0.) for row in state.log_history)
+            before = total - logs["step_time"]
+            save = [self.target_seconds / 2 <= total and before < self.target_seconds]
+            broadcast_object_list(save)
+            control.should_save |= save[0]
+        return control
 
 
 def run(cfg):
@@ -67,6 +85,8 @@ def run(cfg):
     trainer = ShapeTrainer(model=cfg.model.path, reward_funcs=[instantiate(r) for r in cfg.objective.rewards.values()], args=args,
                            train_dataset=rows, estimator=estimator,
                            dynamic_sampling=cfg.objective.dynamic_sampling, budget=budget, diag=diag)
+    if diag and diag.get("checkpoint_at_seconds"):
+        trainer.add_callback(ClockCheckpoint(diag["checkpoint_at_seconds"]))
     logger = WandbLogger(cfg, out) if state.is_main_process else None
     if logger:
         trainer.add_callback(logger)

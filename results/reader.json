@@ -1,0 +1,481 @@
+{
+  "contrastive_development": {
+    "accuracy": {
+      "mean": 0.7337962962962963,
+      "ci95": [
+        0.7006172839506173,
+        0.7677469135802469
+      ],
+      "families": 81
+    },
+    "generic_accuracy": {
+      "mean": 0.5648148148148148,
+      "ci95": [
+        0.5362654320987654,
+        0.5941358024691358
+      ],
+      "families": 81
+    },
+    "accuracy_minus_generic": {
+      "mean": 0.16898148148148148,
+      "ci95": [
+        0.1257716049382716,
+        0.21219135802469136
+      ],
+      "families": 81
+    },
+    "cross_entropy": {
+      "mean": 0.566402196608097,
+      "ci95": [
+        0.5429212916196874,
+        0.5895464625294414
+      ],
+      "families": 81
+    },
+    "cross_entropy_minus_generic": {
+      "mean": -0.12060261686894636,
+      "ci95": [
+        -0.14407886873493794,
+        -0.09770103098843642
+      ],
+      "families": 81
+    }
+  },
+  "contrastive_actor_choice": {
+    "mean": -0.02727320422632922,
+    "ci95": [
+      -0.05806613200167887,
+      -0.0009164273226773218
+    ],
+    "families": 13
+  },
+  "native_reader": {
+    "selected/familiar": {
+      "families": 136,
+      "choice_pp": {
+        "adapted_joint": {
+          "mean": 2.4458741830065356,
+          "lo": 0.17858966503268,
+          "hi": 4.851026348039216
+        },
+        "adapted_outcome": {
+          "mean": 0.903799019607843,
+          "lo": -1.4402062908496733,
+          "hi": 3.385671977124184
+        },
+        "frozen_joint": {
+          "mean": 0.903799019607843,
+          "lo": -1.4402062908496733,
+          "hi": 3.385671977124184
+        },
+        "adapted_split_joint": {
+          "mean": 0.903799019607843,
+          "lo": -1.4402062908496733,
+          "hi": 3.385671977124184
+        },
+        "dense": {
+          "mean": 1.715686274509804,
+          "lo": -0.5055147058823529,
+          "hi": 4.197559232026145
+        },
+        "adapted_joint minus narrow_joint": {
+          "mean": 1.5420751633986927,
+          "lo": -0.8884803921568629,
+          "hi": 3.92156862745098
+        },
+        "adapted_joint minus adapted_outcome": {
+          "mean": 1.5420751633986927,
+          "lo": -0.8884803921568629,
+          "hi": 3.92156862745098
+        },
+        "adapted_split_joint minus frozen_joint": {
+          "mean": 0.0,
+          "lo": 0.0,
+          "hi": 0.0
+        }
+      }
+    },
+    "selected/different": {
+      "families": 112,
+      "choice_pp": {
+        "adapted_joint": {
+          "mean": -0.11780753968253975,
+          "lo": -1.9903273809523812,
+          "hi": 1.773313492063492
+        },
+        "adapted_outcome": {
+          "mean": -1.4322916666666667,
+          "lo": -3.1187996031746033,
+          "hi": 0.26677207341269904
+        },
+        "frozen_joint": {
+          "mean": -1.4322916666666667,
+          "lo": -3.1187996031746033,
+          "hi": 0.26677207341269904
+        },
+        "adapted_split_joint": {
+          "mean": -1.4322916666666667,
+          "lo": -3.1187996031746033,
+          "hi": 0.26677207341269904
+        },
+        "dense": {
+          "mean": 2.0771329365079363,
+          "lo": 0.6073288690476192,
+          "hi": 3.6335875496031758
+        },
+        "adapted_joint minus narrow_joint": {
+          "mean": 1.314484126984127,
+          "lo": -1.029265873015873,
+          "hi": 3.745349702380954
+        },
+        "adapted_joint minus adapted_outcome": {
+          "mean": 1.314484126984127,
+          "lo": -1.029265873015873,
+          "hi": 3.745349702380954
+        },
+        "adapted_split_joint minus frozen_joint": {
+          "mean": 0.0,
+          "lo": 0.0,
+          "hi": 0.0
+        }
+      }
+    },
+    "selected/development": {
+      "families": 29,
+      "choice_pp": {
+        "adapted_joint": {
+          "mean": 0.7423371647509578,
+          "lo": -1.2571839080459768,
+          "hi": 2.9217552681992345
+        },
+        "adapted_outcome": {
+          "mean": -1.1733716475095783,
+          "lo": -4.621946839080461,
+          "hi": 1.5325670498084292
+        },
+        "frozen_joint": {
+          "mean": -1.1733716475095783,
+          "lo": -4.621946839080461,
+          "hi": 1.5325670498084292
+        },
+        "adapted_split_joint": {
+          "mean": -1.1733716475095783,
+          "lo": -4.621946839080461,
+          "hi": 1.5325670498084292
+        },
+        "dense": {
+          "mean": 4.914990421455939,
+          "lo": 1.957465277777778,
+          "hi": 8.387511973180079
+        },
+        "adapted_joint minus narrow_joint": {
+          "mean": 1.915708812260536,
+          "lo": -1.3772150383141764,
+          "hi": 5.962943007662836
+        },
+        "adapted_joint minus adapted_outcome": {
+          "mean": 1.915708812260536,
+          "lo": -1.3772150383141764,
+          "hi": 5.962943007662836
+        },
+        "adapted_split_joint minus frozen_joint": {
+          "mean": 0.0,
+          "lo": 0.0,
+          "hi": 0.0
+        }
+      }
+    },
+    "selected/actor": {
+      "families": 13,
+      "choice_pp": {
+        "adapted_joint": {
+          "mean": 0.274029356060606,
+          "lo": -2.0075181437486123,
+          "hi": 2.1390365277084036
+        },
+        "adapted_outcome": {
+          "mean": 0.08808249042624053,
+          "lo": -1.5198694534632033,
+          "hi": 1.8791943733349987
+        },
+        "frozen_joint": {
+          "mean": 0.08808249042624053,
+          "lo": -1.5198694534632033,
+          "hi": 1.8791943733349987
+        },
+        "adapted_split_joint": {
+          "mean": 0.08808249042624053,
+          "lo": -1.5198694534632033,
+          "hi": 1.8791943733349987
+        },
+        "dense": {
+          "mean": 5.659308139776891,
+          "lo": 3.542540358946609,
+          "hi": 7.795194714140026
+        },
+        "adapted_joint minus narrow_joint": {
+          "mean": 0.18594686563436533,
+          "lo": -1.9642725980616604,
+          "hi": 2.074146122974249
+        },
+        "adapted_joint minus adapted_outcome": {
+          "mean": 0.18594686563436533,
+          "lo": -1.9642725980616604,
+          "hi": 2.074146122974249
+        },
+        "adapted_split_joint minus frozen_joint": {
+          "mean": 0.0,
+          "lo": 0.0,
+          "hi": 0.0
+        }
+      }
+    },
+    "epoch4/familiar": {
+      "families": 136,
+      "choice_pp": {
+        "adapted_joint": {
+          "mean": 3.416053921568628,
+          "lo": 1.092728758169935,
+          "hi": 5.964307598039217
+        },
+        "adapted_outcome": {
+          "mean": 3.589665032679738,
+          "lo": 1.3734426062091505,
+          "hi": 6.005540236928107
+        },
+        "frozen_joint": {
+          "mean": 3.2935049019607843,
+          "lo": 1.0620915032679739,
+          "hi": 5.749591503267973
+        },
+        "adapted_split_joint": {
+          "mean": 3.5692401960784315,
+          "lo": 1.3835273692810461,
+          "hi": 6.096813725490197
+        },
+        "dense": {
+          "mean": 1.715686274509804,
+          "lo": -0.5055147058823529,
+          "hi": 4.197559232026145
+        },
+        "adapted_joint minus narrow_joint": {
+          "mean": -0.20424836601307195,
+          "lo": -2.0938010620915035,
+          "hi": 1.491013071895425
+        },
+        "adapted_joint minus adapted_outcome": {
+          "mean": -0.17361111111111094,
+          "lo": -1.685049019607843,
+          "hi": 1.4093137254901962
+        },
+        "adapted_split_joint minus frozen_joint": {
+          "mean": 0.2757352941176471,
+          "lo": -1.0214971405228759,
+          "hi": 1.7258986928104576
+        }
+      }
+    },
+    "epoch4/different": {
+      "families": 112,
+      "choice_pp": {
+        "adapted_joint": {
+          "mean": 1.1470734126984126,
+          "lo": -0.6081039186507936,
+          "hi": 2.9081411210317465
+        },
+        "adapted_outcome": {
+          "mean": 0.9858630952380951,
+          "lo": -0.7566034226190477,
+          "hi": 2.746775793650794
+        },
+        "frozen_joint": {
+          "mean": 1.0478670634920635,
+          "lo": -0.7316468253968255,
+          "hi": 2.839936755952382
+        },
+        "adapted_split_joint": {
+          "mean": 0.675843253968254,
+          "lo": -1.1904761904761905,
+          "hi": 2.4865141369047628
+        },
+        "dense": {
+          "mean": 2.0771329365079363,
+          "lo": 0.6073288690476192,
+          "hi": 3.6335875496031758
+        },
+        "adapted_joint minus narrow_joint": {
+          "mean": 1.8849206349206349,
+          "lo": 0.16121031746031758,
+          "hi": 3.745039682539683
+        },
+        "adapted_joint minus adapted_outcome": {
+          "mean": 0.1612103174603174,
+          "lo": -0.967261904761905,
+          "hi": 1.2400793650793651
+        },
+        "adapted_split_joint minus frozen_joint": {
+          "mean": -0.3720238095238096,
+          "lo": -1.2772817460317463,
+          "hi": 0.5208333333333333
+        }
+      }
+    },
+    "epoch4/development": {
+      "families": 29,
+      "choice_pp": {
+        "adapted_joint": {
+          "mean": 2.4904214559386975,
+          "lo": -0.5989583333333335,
+          "hi": 6.190134099616858
+        },
+        "adapted_outcome": {
+          "mean": 0.6106321839080459,
+          "lo": -1.6163793103448276,
+          "hi": 3.1492456896551735
+        },
+        "frozen_joint": {
+          "mean": 2.478448275862069,
+          "lo": -0.6226053639846744,
+          "hi": 6.226053639846744
+        },
+        "adapted_split_joint": {
+          "mean": 1.6882183908045976,
+          "lo": -0.5986590038314176,
+          "hi": 4.202885536398469
+        },
+        "dense": {
+          "mean": 4.914990421455939,
+          "lo": 1.957465277777778,
+          "hi": 8.387511973180079
+        },
+        "adapted_joint minus narrow_joint": {
+          "mean": 2.6939655172413794,
+          "lo": -1.4610272988505746,
+          "hi": 8.800886015325672
+        },
+        "adapted_joint minus adapted_outcome": {
+          "mean": 1.8797892720306513,
+          "lo": 0.2274904214559387,
+          "hi": 4.621647509578544
+        },
+        "adapted_split_joint minus frozen_joint": {
+          "mean": -0.7902298850574712,
+          "lo": -3.975395114942529,
+          "hi": 1.5684865900383143
+        }
+      }
+    },
+    "epoch4/actor": {
+      "families": 13,
+      "choice_pp": {
+        "adapted_joint": {
+          "mean": -0.7751688415750915,
+          "lo": -3.938685229700854,
+          "hi": 1.9753486530830284
+        },
+        "adapted_outcome": {
+          "mean": 0.4435733537296037,
+          "lo": -1.4470053058920247,
+          "hi": 2.3320894058198745
+        },
+        "frozen_joint": {
+          "mean": 0.729732507076257,
+          "lo": -1.8754804223554222,
+          "hi": 3.0918427817841883
+        },
+        "adapted_split_joint": {
+          "mean": 1.1915666798479299,
+          "lo": -0.5254308950598013,
+          "hi": 2.8591224855873296
+        },
+        "dense": {
+          "mean": 5.659308139776891,
+          "lo": 3.542540358946609,
+          "hi": 7.795194714140026
+        },
+        "adapted_joint minus narrow_joint": {
+          "mean": -2.6395306082806087,
+          "lo": -7.251268046189921,
+          "hi": 1.0400853486790997
+        },
+        "adapted_joint minus adapted_outcome": {
+          "mean": -1.2187421953046953,
+          "lo": -3.1288891230297478,
+          "hi": 0.19909344128094114
+        },
+        "adapted_split_joint minus frozen_joint": {
+          "mean": 0.46183417277167294,
+          "lo": -0.8092698317307692,
+          "hi": 2.0575563759157514
+        }
+      }
+    }
+  },
+  "policy": {
+    "questions": 262,
+    "four_seed_sparse_vs_grpo": {
+      "by_seed": {
+        "0": [
+          0.005009541984732824,
+          -0.008587786259541985,
+          0.019083969465648856
+        ],
+        "1": [
+          0.023377862595419848,
+          0.009064885496183206,
+          0.03816793893129771
+        ],
+        "2": [
+          0.0178912213740458,
+          0.0040553435114503815,
+          0.03172709923664122
+        ],
+        "3": [
+          -0.030295801526717556,
+          -0.04484732824427481,
+          -0.016459923664122137
+        ]
+      },
+      "fixed_seed_mean": [
+        0.003995706106870229,
+        -0.002325858778625954,
+        0.010436545801526717
+      ]
+    },
+    "two_seed_dense_vs_grpo": {
+      "seeds": [
+        [
+          -0.006202290076335878,
+          -0.019799618320610685,
+          0.007872137404580152
+        ],
+        [
+          0.01025763358778626,
+          -0.004532442748091603,
+          0.025286259541984733
+        ]
+      ],
+      "fixed_seed_mean": [
+        0.0020276717557251907,
+        -0.0073950381679389315,
+        0.01180820610687023
+      ]
+    },
+    "two_seed_online_generated_tokens": {
+      "dense-divergence": 204935137.0,
+      "bellman-witness": 20879841.0
+    },
+    "dense_to_sparse_online_ratio": 9.814975937795696,
+    "dense_to_sparse_ratio_with_retained_fit": 4.9089806238654
+  },
+  "source_sha256": {
+    "paragraph-origin-2026-12-03/refined-eval/results.json": "d3a06afaa0c29ebac690133664698aa8e0f21d6bb8c7209c9d086d1482f669f1",
+    "native-paragraph-path-coverage-20261204/split-head/evaluation/scores/results.json": "ada78c1197b349db9a3f0bf674c9a521c1b23648e16e65170dd6bff078969e7d",
+    "native-paragraph-path-coverage-20261204/evaluation/scores/results.json": "da64aa1b90f74ae5fdafeebe40e2ae7372145e33d0118497848e6135370107f4",
+    "sign/policy/bellman-divergence/replication/assessment/results.json": "21822ce3a31d65495ad179c4dedc68ea97c8ba3adce48eb4e0eafd949e850d87",
+    "sign/policy/dense-divergence/assessment/study-results.json": "c9500572230af6e178c07f63a760ef1adbabc48b931f2db50bca94af7552805f",
+    "sign/policy/dense-divergence/assessment/cost-results.json": "3ec984d1dd635e88d776dd4a453e1ee703e4643254a9536c4c60bcfa5b47176b",
+    "sign/policy/dense256-control/witness-future/shared-fit-cost.json": "b1a5683603679e9e766f2e918f12af988910f59520833e50f9f116df927dae08",
+    "sign/policy/dense256-control/witness-future/calibration-cost.json": "3fe77bbf76e07d007255a9e309c5f189ef8cfe7beaa97417f4c7a32a7986502c"
+  }
+}

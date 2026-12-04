@@ -32,7 +32,7 @@ def source_files():
                 raise ValueError(f'Freeze requires regular source files: {path}')
             if path.is_file():
                 files.append(path)
-    files += [source / name for name in ('pyproject.toml', 'uv.lock', 'EXPERIMENT_LOG.md')]
+    files += [source / name for name in ('pyproject.toml', 'uv.lock', 'experiments.tsv')]
     files += [source / 'scripts/tmp_ssl-diag' / name for name in (
         'reader_training_list.py', 'pilot_overlap.py', 'old_set_duplicates.py',
     )]

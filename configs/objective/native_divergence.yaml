@@ -1,0 +1,4 @@
+defaults: [bellman_divergence, _self_]
+estimator:
+  native_model: ???
+  native_head: future

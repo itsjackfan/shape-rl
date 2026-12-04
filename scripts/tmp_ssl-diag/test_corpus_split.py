@@ -138,11 +138,9 @@ def assign_from_proposal(work, until, decisions, source):
 
 
 def generator_namespace(name="test_generator"):
-    runbook = Path(__file__).with_name("corpus_runbook.md").read_text()
-    driver = runbook.split("# file: generate.py\n", 1)[1].split("\n```", 1)[0]
-    namespace = {"__name__": name}
-    exec(compile(driver, "generate.py", "exec"), namespace)
-    return namespace
+    import runpy
+
+    return runpy.run_path(str(Path(__file__).with_name("corpus_generate.py")), run_name=name)
 
 
 def test_generator_resumes_committed_neutral_shard_before_thresholds(tmp_path, neutral_archive, monkeypatch):

@@ -255,7 +255,7 @@ def run(args):
     rows = source_rows(Path(manifest["rollout"]), ranks, all_ids,
                        generation.rollout.samples, owned=ids if args.plan_only else owned)
     if not args.plan_only:
-        paths.check_logged(paths.ROOT / "EXPERIMENT_LOG.md", "ssl-diag", args.output.name)
+        paths.check_logged(paths.ROOT / "experiments.tsv", "ssl-diag", args.output.name)
         bind_manifest(args.output, manifest)
         budget = DatasetBudget(args.output, ids, args.max_bytes)
 

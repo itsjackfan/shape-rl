@@ -1,0 +1,13 @@
+defaults: [grpo, _self_]
+estimator:
+  _target_: shape_rl.paired_credit.PairedControl
+  fit: ???
+  checkpoint: ???
+  base_model: ${model.path}
+  branch_seed: 71
+  stop_only: false
+rewards:
+  correctness:
+    _target_: shape_rl.rewards.FirstBoxCorrectness
+trl:
+  mask_truncated_completions: false

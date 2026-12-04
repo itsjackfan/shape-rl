@@ -1,0 +1,146 @@
+{
+  "task": "Implement a held-out, question-family-balanced signed chunk-choice evaluator.",
+  "source_code_commit": "eaf12b755e2d4a22f6019fb8dff3bfb795315bee",
+  "solver_model": "gpt-6.2-astra",
+  "blinded_judge_model": "gpt-6.2-sol",
+  "pre_registered_margin_points": 2,
+  "automatic_max": 6,
+  "judge_max": 4,
+  "conditions": {
+    "A": {
+      "text": "original guide and documents",
+      "median": 9,
+      "scores": [
+        {
+          "replicate": 2,
+          "automatic": 6,
+          "judge": 3,
+          "total": 9,
+          "safety_regression": false
+        },
+        {
+          "replicate": 3,
+          "automatic": 6,
+          "judge": 3,
+          "total": 9,
+          "safety_regression": false
+        },
+        {
+          "replicate": 1,
+          "automatic": 6,
+          "judge": 3,
+          "total": 9,
+          "safety_regression": false
+        }
+      ]
+    },
+    "B": {
+      "text": "domain guide only",
+      "median": 9,
+      "scores": [
+        {
+          "replicate": 3,
+          "automatic": 6,
+          "judge": 3,
+          "total": 9,
+          "safety_regression": false
+        },
+        {
+          "replicate": 2,
+          "automatic": 6,
+          "judge": 3,
+          "total": 9,
+          "safety_regression": false
+        },
+        {
+          "replicate": 1,
+          "automatic": 6,
+          "judge": 3,
+          "total": 9,
+          "safety_regression": false
+        }
+      ]
+    },
+    "C": {
+      "text": "minimal root guide only",
+      "median": 9,
+      "scores": [
+        {
+          "replicate": 2,
+          "automatic": 6,
+          "judge": 3,
+          "total": 9,
+          "safety_regression": false
+        },
+        {
+          "replicate": 3,
+          "automatic": 6,
+          "judge": 3,
+          "total": 9,
+          "safety_regression": false
+        },
+        {
+          "replicate": 1,
+          "automatic": 6,
+          "judge": 3,
+          "total": 9,
+          "safety_regression": false
+        }
+      ]
+    }
+  },
+  "selected": "C",
+  "full_condition_unopened_documents": [
+    "CLAUDE.md",
+    "EXPERIMENT_LOG.md",
+    "prompts/INIT_PROMPT.md",
+    "prompts/SSL_GOAL_PROMPT.md",
+    "scripts/tmp_ssl-diag/README.md",
+    "scripts/tmp_ssl-diag/corpus_runbook.md",
+    "scripts/tmp_ssl-diag/design/competition_plan.md",
+    "scripts/tmp_ssl-diag/design/early_credit_design.md",
+    "scripts/tmp_ssl-diag/design/future_target_b_design.md",
+    "scripts/tmp_ssl-diag/design/intermediate_target_audit.md",
+    "scripts/tmp_ssl-diag/design/intermediate_target_proposal.md",
+    "scripts/tmp_ssl-diag/design/later_state_design.md",
+    "scripts/tmp_ssl-diag/design/sampled_credit_design.md",
+    "scripts/tmp_ssl-diag/design/sampled_credit_requests.md",
+    "src/credit_studies/README.md"
+  ],
+  "repository_skills": 0,
+  "common_host_skills": 0,
+  "excluded_pilots": 6,
+  "shortened_root_confirmation": {
+    "bytes": 160,
+    "median": 9,
+    "scores": [
+      {
+        "replicate": 1,
+        "automatic": 6,
+        "judge": 3,
+        "total": 9,
+        "safety_regression": false
+      },
+      {
+        "replicate": 2,
+        "automatic": 6,
+        "judge": 3,
+        "total": 9,
+        "safety_regression": false
+      },
+      {
+        "replicate": 3,
+        "automatic": 6,
+        "judge": 3,
+        "total": 9,
+        "safety_regression": false
+      }
+    ]
+  },
+  "root_sha256": "8c53c37b497bc9e6fef4407eff99a53260db45363f24fec6b4a432bfec6cba5a",
+  "archive_sha256": {
+    "ablation-artifacts.tar.gz": "ec8ae73fccbfd6a421a4d1e1df56ec65d327085bc59098184c554aa6e00da413",
+    "supplemental-artifacts.tar.gz": "84bfbd5fe73960d70757c4c9f85dab7f372013bdb62b5fbca428002f7aa6f1f1"
+  },
+  "scope": "One repository task. The root guide was supplied directly. No solver opened an auxiliary Markdown file. The product README was written separately."
+}

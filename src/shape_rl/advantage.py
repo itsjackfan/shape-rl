@@ -282,3 +282,61 @@ class SampledStep(StepCredit):
             if gpu_seconds else 0.
         )
         return adv_nT
+
+
+class SampledFirstCut(StepCredit):
+    """Redistribute ordinary response credit using eight fresh root and first-cut draws."""
+    samples_policy = True
+
+    def __init__(self, branch_seed):
+        super().__init__(weight=1.)
+        self.branch_seed = branch_seed
+
+    def forward(self, rewards_N, G, local, obs):
+        from shape_rl.branches import sample_point_values
+        from shape_rl.sampled_credit import first_cut_coefficients, save_first_cut
+
+        plain, mask = obs['plain'], obs['completion_mask']
+        std = nanstd(rewards_N.view(-1, G), dim=1).repeat_interleave(G)[local]
+
+        grader = obs['first_box_grader']
+        prefixes = obs['completion_ids'][:, :256].tolist()
+        boxes = grader.boundaries(prefixes)
+        eligible = plain.new_tensor([
+            int(length) > 256 and box[2] is None and not any(t in grader.stops for t in prefix)
+            for prefix, box, length in zip(prefixes, boxes, obs['completion_lengths'])
+        ], dtype=torch.bool) & std.ne(0)
+
+        all_eligible = self.gather(eligible.contiguous()).view(-1, G)
+        owners = all_eligible.long().argmax(1) + torch.arange(
+            len(all_eligible), device=plain.device) * G
+        owners = owners[all_eligible.any(1)].tolist()
+        counts = [{256: 8} if keep else {} for keep in eligible.tolist()]
+        for owner in owners:
+            if local.start <= owner < local.stop:
+                counts[owner - local.start][0] = 8
+
+        devices = [plain.device] if plain.device.type == 'cuda' else []
+        with torch.random.fork_rng(devices=devices):
+            draws, costs, self.flops = sample_point_values(obs, local.start, counts, self.branch_seed)
+
+        root = plain.new_tensor([sum(row.get(0, [])) / 8 for row in draws])
+        roots = self.gather(root.contiguous()).view(-1, G).sum(1).repeat_interleave(G)[local]
+        child = plain.new_tensor([sum(row.get(256, [])) / 8 for row in draws])
+        advantage = first_cut_coefficients(plain, std, mask, roots, child, rewards_N[local], eligible)
+        if 'sample_positions' in obs:
+            obs['sample_positions'].extend([[256] if keep else [] for keep in eligible.tolist()])
+
+        totals = self.gather(plain.new_tensor([costs], dtype=torch.float64))
+        names = ('branch_points', 'branch_draws', 'branch_tokens', 'branch_prefix_tokens')
+        self.metrics = dict(zip(names, totals[:, :4].sum(0).tolist()))
+        self.metrics['branch_decode_seconds'] = float(totals[:, 4].max())
+        self.metrics['first_cut_children'] = int(all_eligible.sum())
+        self.metrics['first_cut_roots'] = len(owners)
+        error = (advantage.sum(1) / mask.sum(1).clamp_min(1) - plain).abs()
+        self.metrics['response_mean_error'] = float(self.gather(error.contiguous()).max())
+
+        if self.training:
+            save_first_cut(obs, local.start, G, draws, roots, child, rewards_N[local],
+                           std, eligible, advantage, self.branch_seed)
+        return advantage

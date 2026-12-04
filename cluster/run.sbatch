@@ -64,10 +64,9 @@ done
 if [ "$pilot" = 1 ]; then
   output_root=$(pilot_command check "$entry" "$@")
   set -- "$@" "output_root=$output_root" 'hydra.run.dir=${output_root}/${exp}/slurm' hydra/job_logging=disabled hydra.output_subdir=null
-  export FLA_DIR=/n/netscratch/kempner_krajan_lab/Lab/kzheng/pylibs/fla
   export CREDIT_KERNEL_TABLE="$PWD/src/credit/kernel_table"
   export FLA_CONFIG_DIR="$CREDIT_KERNEL_TABLE" FLA_CACHE_MODE=fuzzy
-  export PYTHONPATH="$PYTHONPATH:$FLA_DIR"
+  export PYTHONPATH="$PYTHONPATH${FLA_DIR:+:$FLA_DIR}"
   export VLLM_CACHE_ROOT=/scratch/$SLURM_JOB_ID/vllm XDG_CACHE_HOME=/scratch/$SLURM_JOB_ID/cache
   export VLLM_CONFIG_ROOT=/scratch/$SLURM_JOB_ID/vllm-config VLLM_NO_USAGE_STATS=1
   export WANDB_DIR=/scratch/$SLURM_JOB_ID/wandb

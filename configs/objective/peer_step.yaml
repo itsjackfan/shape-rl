@@ -1,0 +1,10 @@
+defaults: [grpo, _self_]
+estimator:
+  _target_: shape_rl.peer_step.PeerStep
+  deployment: ???
+  arm: geometry
+rewards:
+  correctness:
+    _target_: shape_rl.rewards.FirstBoxCorrectness
+trl:
+  mask_truncated_completions: false

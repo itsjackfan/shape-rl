@@ -38,7 +38,9 @@ def test_open_list_to_scorable_dataset(tmp_path, monkeypatch, capsys, shards):
     args = ["build", "--corpus", str(tmp_path), "--ids", str(ids), "--shards", str(shards),
             "--rollout", str(source), "--output", str(out), "--target", "4", "--window", "0",
             "--draws", "4", "--sizing", str(sizing)]
-    (tmp_path / "EXPERIMENT_LOG.md").write_text("## ssl-diag\n- 2026-11-27 — open-build-test: fixture\n")
+    (tmp_path / "experiments.tsv").write_text(
+        "experiment\tablation\trecorded_at\tpurpose\nssl-diag\topen-build-test\t2026-11-27 12:00\tfixture\n"
+    )
     monkeypatch.setattr(builder.paths, "ROOT", tmp_path)
     monkeypatch.setattr(builder, "MODEL", tmp_path)
     monkeypatch.setattr(AutoTokenizer, "from_pretrained", lambda *a, **kw: CharacterTokenizer())

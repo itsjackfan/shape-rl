@@ -1,5 +1,6 @@
 """Test boxed-answer rewards and per-response advantages."""
 import torch
+import pytest
 
 from shape_rl.advantage import AdvantageEstimator, ZeroAdvantage
 from shape_rl.rewards import Correctness
@@ -20,3 +21,38 @@ def test_zero_estimator_shapes():
     rewards_N = torch.rand(12)
     adv = ZeroAdvantage()(rewards_N, 4, slice(4, 8), {})
     assert isinstance(ZeroAdvantage(), AdvantageEstimator) and adv.shape == (4,) and (adv == 0).all()
+
+
+@pytest.mark.parametrize("argument, expected", [
+    (r"a < \frac{3}{4}", 1.0),
+    (r"a \le \frac{3}{4}", 0.0),
+    (r"a \le 0", 0.0),
+    (r"a > \frac{3}{4}", 0.0),
+])
+def test_interval_reference_accepts_only_equivalent_inequality(argument, expected):
+    from shape_rl.rewards import first_grade
+
+    assert first_grade(r"\left(-\infty, \frac{3}{4}\right)", argument) == expected
+
+
+def test_complete_answer_list_requires_all_values():
+    from shape_rl.rewards import first_grade
+
+    assert first_grade("1,9", "9,1") == 1.0
+    assert first_grade("1,9", "9") == 0.0
+    assert first_grade("1,9", "1,9,10") == 0.0
+
+
+def test_first_and_last_box_conventions_remain_distinct():
+    from shape_rl.rewards import _first_box, first_grade, grade, last_boxed
+
+    class Characters:
+        def decode(self, ids, **kwargs):
+            return "".join(map(chr, ids))
+
+    text = r"\boxed{2} then \boxed{3}"
+    box = _first_box(Characters(), list(map(ord, text)), set())[2]
+    assert first_grade("2", box[2]) == 1.0
+    assert last_boxed(text) == "3"
+    assert grade(text, True, "3") == 1
+    assert grade(text, False, "3") == -1

@@ -11,6 +11,7 @@ N state rows, J tries, L layers, D hidden width.
 from dataclasses import dataclass
 import glob
 import json
+import os
 from pathlib import Path
 from typing import NamedTuple
 
@@ -18,7 +19,7 @@ import numpy as np
 import pandas as pd
 import pyarrow.parquet as pq
 
-_OUT_ROOT = Path('/n/netscratch/kempner_krajan_lab/Lab/kzheng/shape-rl/outputs')
+_OUT_ROOT = Path(os.environ.get('SHAPE_RL_OUTPUT_ROOT', 'outputs'))
 A_ROOT = _OUT_ROOT / 'ssl-diag/anscat'
 CF = _OUT_ROOT / 'cf-data/full'
 _DAPO = _OUT_ROOT / 'ssl-diag/hard16c-dapo'

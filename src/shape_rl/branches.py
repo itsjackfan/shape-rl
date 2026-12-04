@@ -100,13 +100,8 @@ def save_calibration(rows, output_dir, update, rank):
               file=sys.stderr, flush=True)
 
 
-def sample_values(obs, first_row, draw_n, positions, draws, seed, diagnostic, rewards_n):
-    """Return two success rates from disjoint draws at each scored position, calibration rows, counts and FLOPs.
-    Each half maps prefix length to the fraction correct in half the draws for one try. A diagnostic-only prefix
-    contributes a calibration row even in a constant-reward group, and never enters either credit map.
-    Counts give credit positions, diagnostic positions, diagnostic-only positions, distinct requested positions,
-    draws, generated tokens, repeated input tokens and engine seconds, in order. FLOPs charge the prompt,
-    prefix and continuation for each draw without a discount for cached prefixes."""
+def _draw_prefixes(obs, first_row, points, counts, seed, horizon=None):
+    """Run the native policy sampler once with a fixed draw count per prefix."""
     from vllm import SamplingParams
 
     generation = obs["generation"]
@@ -120,7 +115,52 @@ def sample_values(obs, first_row, draw_n, positions, draws, seed, diagnostic, re
                     top_p=generation.top_p, top_k=generation.top_k, min_p=generation.min_p or 0.)
     decoding.update(generation.generation_kwargs)
     cap = decoding.pop("max_tokens", generation.max_completion_length)
+    requests = [{"prompt_token_ids": prompts[i] + completions[i][:t]} for i, t in points]
+    params = [SamplingParams(**dict(decoding, n=int(draws), max_tokens=min(cap - t, horizon) if horizon is not None else cap - t, logprobs=None, detokenize=False,
+                                    seed=point_seed(seed, obs["training_seed"], obs["step"], first_row + i, t)))
+              for (i, t), draws in zip(points, counts, strict=True)]
+    start = time.perf_counter()
+    outputs = generation.llm.generate(requests, sampling_params=params, use_tqdm=False) if points else []
+    seconds = time.perf_counter() - start
 
+    results, lengths, generated = [], [], 0
+    for (i, t), count, result in zip(points, counts, outputs, strict=True):
+        ordered = sorted(result.outputs, key=lambda draw: draw.index)
+        suffixes = [draw.token_ids for draw in ordered]
+        if len(suffixes) != count:
+            raise RuntimeError(f"sampled point {(first_row + i, t)} returned {len(suffixes)} draws, expected {count}")
+        ids = [completions[i][:t] + list(suffix) for suffix in suffixes]
+        scores = grader.grade_ids(ids, [obs["answers"][i]] * count)
+        results.append((i, t, ids, scores, ordered))
+        generated += sum(map(len, suffixes))
+        lengths.extend(len(prompts[i]) + len(row) for row in ids)
+    flops = obs["flop_model"].forward(torch.tensor(lengths))
+    costs = (len(points), len(lengths), generated, sum(lengths) - generated, seconds)
+    return completions, cap, results, costs, flops
+
+
+def sample_point_values(obs, first_row, draw_counts, seed):
+    """Return raw graded outcomes for prescribed positive draws per response/prefix."""
+    points = sorted((i, t) for i, row in enumerate(draw_counts) for t, n in row.items() if n > 0)
+    counts = [int(draw_counts[i][t]) for i, t in points]
+    _, _, results, costs, flops = _draw_prefixes(obs, first_row, points, counts, seed)
+    values = [{} for _ in draw_counts]
+    for i, t, _, scores, _ in results:
+        values[i][t] = scores
+    return values, costs, flops
+
+
+def sample_values(obs, first_row, draw_n, positions, draws, seed, diagnostic, rewards_n):
+    """Return disjoint half-draw values, diagnostic records, counts and full sampling costs.
+
+    Diagnostic-only prefixes never enter the credit maps. FLOPs charge prompt,
+    prefix and continuation per draw, without a discount for cached prefixes.
+    """
+    grader = obs["first_box_grader"]
+    generation = obs["generation"]
+    cap = generation.generation_kwargs.get("max_tokens", generation.max_completion_length)
+    completions = [ids[:length].tolist() for ids, length in
+                   zip(obs["completion_ids"], obs["completion_lengths"].tolist())]
     credit_points = {(i, t) for i, ends in enumerate(positions) if draw_n[i] for t in ends}
     diagnostic_points = set()
     if diagnostic:
@@ -128,36 +168,16 @@ def sample_values(obs, first_row, draw_n, positions, draws, seed, diagnostic, re
             (i, DIAGNOSTIC_POSITION) for i, ids in enumerate(completions)
             if diagnostic_eligible(ids, grader, cap)
         }
-
     points = sorted(credit_points | diagnostic_points)
-    requests = [{"prompt_token_ids": prompts[i] + completions[i][:t]} for i, t in points]
-    params = [SamplingParams(**dict(decoding, n=draws, max_tokens=cap - t, logprobs=None, detokenize=False,
-                                    seed=point_seed(seed, obs["training_seed"], obs["step"], first_row + i, t)))
-              for i, t in points]
-
-    start = time.perf_counter()
-    outputs = generation.llm.generate(requests, sampling_params=params, use_tqdm=False) if points else []
-    seconds = time.perf_counter() - start
-
+    completions, cap, results, costs, flops = _draw_prefixes(obs, first_row, points, [draws] * len(points), seed)
     halves = ([{} for _ in completions], [{} for _ in completions])
-    records = []
-    lengths, generated, half = [], 0, draws // 2
-    for (i, t), result in zip(points, outputs, strict=True):
-        outputs_by_index = sorted(result.outputs, key=lambda draw: draw.index)
-        suffixes = [draw.token_ids for draw in outputs_by_index]
-        if len(suffixes) != draws:
-            raise RuntimeError(f"sampled point {(first_row + i, t)} returned {len(suffixes)} draws, expected {draws}")
-        ids = [completions[i][:t] + list(suffix) for suffix in suffixes]
-        scores = grader.grade_ids(ids, [obs["answers"][i]] * draws)
+    records, half = [], draws // 2
+    for i, t, ids, scores, ordered in results:
         if (i, t) in credit_points:
             halves[0][i][t] = sum(scores[:half]) / half
             halves[1][i][t] = sum(scores[half:]) / half
         if (i, t) in diagnostic_points:
-            records.append(_calibration_row(obs, i, first_row, completions[i], cap, ids, scores, outputs_by_index,
+            records.append(_calibration_row(obs, i, first_row, completions[i], cap, ids, scores, ordered,
                                             rewards_n[i]))
-        generated += sum(map(len, suffixes))
-        lengths.extend(len(prompts[i]) + len(row) for row in ids)
-    flops = obs["flop_model"].forward(torch.tensor(lengths))
-    counts = (len(credit_points), len(diagnostic_points), len(diagnostic_points - credit_points), len(points),
-              len(lengths), generated, sum(lengths) - generated, seconds)
+    counts = (len(credit_points), len(diagnostic_points), len(diagnostic_points - credit_points), *costs)
     return halves, records, counts, flops

@@ -1,11 +1,8 @@
 #!/bin/bash
-# Mirror this branch's working tree to the cluster using an existing SSH connection.
-# Enable in the clone with git config core.hooksPath cluster/hooks. SSH batch mode requires an authenticated connection.
-# Usage: cluster/hooks/post-commit
-b=$(git rev-parse --abbrev-ref HEAD)
-dst=/n/holylabs/ydu_lab/Lab/jfan425/shape-rl/$b
-printf '%s %s\n' "$b" "$(git rev-parse HEAD)" > .gitinfo
-# Root-anchored exclusions protect remote credentials, the environment and outputs from deletion.
-rsync -az --delete --exclude /.git --exclude /.venv --exclude /.env --exclude /outputs --exclude /wandb \
-  --exclude __pycache__ --exclude .pytest_cache -e "ssh -o BatchMode=yes" --rsync-path="mkdir -p $dst && rsync" ./ "fasrc:$dst/" \
-  || echo "post-commit: sync failed; run 'ssh fasrc' once, then 'cluster/hooks/post-commit'"
+set -eu
+[ -n "${SHAPE_RL_SYNC_DEST:-}" ] || exit 0
+branch=$(git rev-parse --abbrev-ref HEAD)
+dest=${SHAPE_RL_SYNC_DEST%/}/$branch/
+printf '%s %s\n' "$branch" "$(git rev-parse HEAD)" > .gitinfo
+rsync -azs --mkpath --exclude /.git --exclude /.venv --exclude /.env --exclude /outputs \
+  --exclude /wandb --exclude __pycache__ --exclude .pytest_cache -e 'ssh -o BatchMode=yes' ./ "$dest"
