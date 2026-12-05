@@ -37,3 +37,11 @@ def test_train_smoke(cfg_factory, monkeypatch, objective):
     hist = trainer.state.log_history
     assert trainer.state.global_step == 1 and trainer.flops_total > 0
     assert any("math/mean_score" in h for h in hist) and any("flops" in h for h in hist)
+
+
+def test_weights_follow_reward_names(cfg_factory):
+    cfg = cfg_factory(overrides=['objective=dapo', '+objective.trl.reward_weights={overlong:0.3,correctness:1.0}'])
+    assert train.grpo_kwargs(cfg)['reward_weights'] == [1., .3]
+    cfg = cfg_factory(overrides=['objective=dapo', '+objective.trl.reward_weights={correctness:1.0}'])
+    with pytest.raises(ValueError, match='match the configured rewards'):
+        train.grpo_kwargs(cfg)

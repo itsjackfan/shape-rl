@@ -22,7 +22,14 @@ from shape_rl.trainer import ShapeTrainer
 def grpo_kwargs(cfg) -> dict:
     """Resolve options for JSON serialization. Precedence from highest to lowest is objective, training, then model."""
     c = lambda x: OmegaConf.to_container(x, resolve=True) if x is not None else {}
-    return {**c(cfg.model.get("trl")), **c(cfg.train), **c(cfg.objective.trl)}
+    options = {**c(cfg.model.get("trl")), **c(cfg.train), **c(cfg.objective.trl)}
+    weights = options.get("reward_weights")
+    if isinstance(weights, dict):
+        names = cfg.objective.rewards.keys()
+        if set(weights) != set(names):
+            raise ValueError("Named reward_weights must match the configured rewards")
+        options["reward_weights"] = [weights[name] for name in names]
+    return options
 
 
 def train_dataset(cfg):

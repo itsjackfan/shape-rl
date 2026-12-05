@@ -176,10 +176,37 @@ def evaluate(manifest, models, split, output, enrollment=None, comparisons=(), a
                                           for seed, frame in coeff.groupby('seed')}
         report['actor_family_alignment'] = intervals(coeff.groupby(['family', 'arm']).value.sum().unstack(), rng, comparisons)
     output.mkdir(parents=True, exist_ok=False)
+    members = per_path.index.to_frame(index=False)[['family', 'trajectory', 'band']].drop_duplicates()
+    members.to_parquet(output / 'band_members.parquet', index=False)
     families.to_parquet(output / 'families.parquet')
     (output / 'results.json').write_text(json.dumps(report, indent=2) + '\n')
     print(report['metrics'].get('pairs/choice_pp', {}), flush=True)
     return report
+
+
+def validate_grading(site):
+    """Check optional archived draw evidence; counts-only panels remain supported."""
+    for half in ('a', 'b'):
+        draws, correct = site[f'draws_{half}'], site[f'correct_{half}']
+        counts = all(type(x) is int or (type(x) is float and x.is_integer()) for x in (draws, correct))
+        if not counts or not (draws > 0 and 0 <= correct <= draws):
+            raise ValueError('Each boundary needs two nonempty valid grading halves')
+    draws = site['draws_a'] + site['draws_b']
+    correct = site['correct_a'] + site['correct_b']
+    if site.get('draws', draws) != draws or site.get('correct', correct) != correct:
+        raise ValueError('Boundary aggregate counts differ from grading halves')
+    if 'seeds' in site:
+        seeds = site['seeds']
+        if len(seeds) != draws or len(set(seeds)) != len(seeds):
+            raise ValueError('Boundary seeds must be unique and match grading draw counts')
+    if 'outcomes' in site:
+        outcomes = site['outcomes']
+        if len(outcomes) != draws or any(value not in (0, 1) for value in outcomes):
+            raise ValueError('Boundary outcomes must be binary and match grading draw counts')
+        # Archived graders store draw order: the first draws_a outcomes form half a.
+        middle = int(site['draws_a'])
+        if (sum(outcomes[:middle]), sum(outcomes[middle:])) != (site['correct_a'], site['correct_b']):
+            raise ValueError('Boundary outcomes differ from grading half counts')
 
 
 def validate_inputs(rows, models, comparisons=()):
@@ -212,10 +239,7 @@ def validate_inputs(rows, models, comparisons=()):
         if len(set(ends)) != len(ends):
             raise ValueError('Duplicate manifest boundary')
         for site in row['boundaries']:
-            for half in ('a', 'b'):
-                draws, correct = site[f'draws_{half}'], site[f'correct_{half}']
-                if not (draws > 0 and 0 <= correct <= draws):
-                    raise ValueError('Each boundary needs two nonempty valid grading halves')
+            validate_grading(site)
         if any(end not in ends for span in row['spans'] for end in span):
             raise ValueError('Span endpoint missing from manifest boundaries')
         for name, predictions in models.items():

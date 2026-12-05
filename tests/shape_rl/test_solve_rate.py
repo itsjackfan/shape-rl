@@ -29,3 +29,12 @@ def test_mixed_solve_config(cfg_factory, monkeypatch):
     monkeypatch.setattr(data, "gsm8k", lambda split: source(["q"]))
     monkeypatch.setattr(data, "math", lambda split: source(["r"]))
     assert len(data.load_train(c)) == 1
+
+
+def test_multiple_passes_keep_their_seeded_loader_order(tmp_path):
+    questions = ['a', 'b', 'c', 'd', 'e']
+    rows = source(questions)
+    stage_a(tmp_path, {q: [(3, 1), (6, 1)] for q in questions})
+    selected = data.by_solve_rate({'math': rows}, str(tmp_path), cap=4, passes=3, seed=19)
+    expected = [prompt for seed in (19, 20, 21) for prompt in rows.shuffle(seed=seed)['prompt']]
+    assert list(selected['prompt']) == expected

@@ -5,8 +5,51 @@ import pytest
 import torch
 
 from shape_rl.advantage import group_relative
-from shape_rl.hidden_credit import HiddenStep
+from shape_rl.hidden_credit import FrozenPrefixReader, HiddenStep
+from shape_rl.predictive_adapter import PredictiveValueAdapter
 from shape_rl.sampled_credit import td_coefficients
+
+
+def test_frozen_prefix_reader_normalizes_causal_features(monkeypatch):
+    class Decoder(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layers = torch.nn.ModuleList([torch.nn.Identity() for _ in range(20)])
+            self.norm = torch.nn.RMSNorm(2, eps=1e-5)
+            self.norm.weight.data.copy_(torch.tensor([2., 3.]))
+
+        def forward(self, input_ids, use_cache):
+            assert input_ids.tolist() == [[3, 4, 5, 6]] and not use_cache
+            hidden = torch.stack((input_ids.float(), input_ids.float() + 1), dim=-1)
+            for layer in self.layers:
+                hidden = layer(hidden)
+            return hidden
+
+    reader = FrozenPrefixReader.__new__(FrozenPrefixReader)
+    reader.decoder = Decoder()
+    reader.device = 'cpu'
+    reader.adapter = PredictiveValueAdapter(2, hidden=4, dropout=0.)
+    features = []
+
+    def predict(context, mask, endpoint):
+        features.append((context.clone(), mask.clone(), endpoint.clone()))
+        return torch.tensor([.25])
+
+    monkeypatch.setattr(reader.adapter, 'predict', predict)
+    values, tokens, flops = reader.values([3, 4], [5, 6, 99], [0, 2])
+    assert values == {0: .25, 2: .25} and tokens == 4 and flops > 0
+    assert not reader.decoder.layers[19]._forward_hooks
+    raw = torch.tensor([[3., 4.], [4., 5.], [5., 6.], [6., 7.]])
+    normalized = raw * torch.rsqrt(raw.square().mean(-1, keepdim=True) + 1e-5)
+    normalized *= torch.tensor([2., 3.])
+    root_context, root_mask, root_endpoint = features[0]
+    assert not root_mask.any() and not root_context.any()
+    torch.testing.assert_close(root_endpoint[0], normalized[1].half())
+    context, mask, endpoint = features[1]
+    assert mask.tolist() == [[False] * 15 + [True]]
+    assert not context[:, :-1].any()
+    torch.testing.assert_close(context[0, -1], normalized[2:4].mean(0).half())
+    torch.testing.assert_close(endpoint[0], normalized[3].half())
 
 
 @pytest.mark.parametrize('grid', [2, 16])

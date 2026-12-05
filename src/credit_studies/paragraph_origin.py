@@ -2,8 +2,7 @@
 
 Each example has four boundary states (before and after two paragraphs), measured
 success rates at those boundaries, and four independently sampled futures per
-boundary. Pass a training mask to prepare and train so scaling and the future
-basis use training data only. predict returns the first credit minus the second.
+boundary. The value contrast is the first paragraph’s credit minus the second’s.
 """
 import numpy as np
 import torch
@@ -23,7 +22,6 @@ def prepare(x, y, widths, future, mask):
     reward_scale = y[mask].std().clip(1e-5)
     raw = future[mask].reshape(-1, future.shape[-1])
     fcenter = raw.mean(0)
-    # Fold-only unsupervised snippet basis; both auxiliary objectives see identical vectors.
     _, _, axes = np.linalg.svd(raw - fcenter, full_matrices=False)
     axes = axes[:64].T
     projected = (future - fcenter) @ axes

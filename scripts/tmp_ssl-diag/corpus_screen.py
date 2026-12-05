@@ -429,7 +429,7 @@ def residual(work, assignment, output, *, seed=20261127, root=ROOT):
              "Keys use the frozen answer normalization from corpus_screen.answer_keys. "
              "Each fenced excerpt contains the first 400 characters of its complete source text. "
              "Shorter texts appear in full. No pair in this file has been labeled by the sampler. "
-             "An independent reader should consult the complete source when an excerpt is insufficient.\n",
+             "Complete source texts are available at the paths below.\n",
              f"Dry assignment `{assignment}`\n",
              f"Dry-assignment SHA-256 `{file_sha256(assignment)}`\n",
              f"Rank SHA-256 `{rank_digest}`\n",

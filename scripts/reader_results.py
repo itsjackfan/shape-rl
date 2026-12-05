@@ -5,6 +5,17 @@ import json
 from pathlib import Path
 
 
+def check_future_control(joint, outcome, joint_fit, outcome_fit):
+    if not (joint['adapted'] and outcome['adapted'] and joint['epoch'] == outcome['epoch']
+            and joint['future_weight'] > 0 and outcome['future_weight'] == 0):
+        raise ValueError("Future-state comparison needs matched adapted checkpoints with the auxiliary target on and off")
+    for field in ('batch_size', 'live_endpoints_only', 'parameters', 'edge_support'):
+        if joint_fit[field] != outcome_fit[field]:
+            raise ValueError(f"Reader controls differ in {field}")
+    if joint_fit['epoch_substitutions']['sha256'] != outcome_fit['epoch_substitutions']['sha256']:
+        raise ValueError("Reader controls saw different training paths")
+
+
 def collect(archive, outputs):
     sources = {}
 
@@ -16,7 +27,12 @@ def collect(archive, outputs):
     path = 'native-paragraph-path-coverage-20261204/'
     origin = load(archive, 'paragraph-origin-2026-12-03/refined-eval/results.json')
     scores = load(archive, path + 'split-head/evaluation/scores/results.json')['evaluations']
-    shared = load(archive, path + 'evaluation/scores/results.json')['evaluations']
+    shared_report = load(archive, path + 'evaluation/scores/results.json')
+    arms = ('adapted_joint', 'adapted_outcome')
+    checkpoints = [shared_report['checkpoints'][f'epoch4/{arm}']['checkpoint'] for arm in arms]
+    fits = [load(archive, path + f'reader/fit/{arm}/report.json') for arm in arms]
+    check_future_control(*checkpoints, *fits)
+    shared = shared_report['evaluations']
     study = 'sign/policy/'
     four = load(outputs, study + 'bellman-divergence/replication/assessment/results.json')
     dense = load(outputs, study + 'dense-divergence/assessment/study-results.json')

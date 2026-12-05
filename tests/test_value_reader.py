@@ -1,5 +1,7 @@
 """CPU contract checks for prefix isolation, targets and checkpoint restoration."""
 import copy
+import json
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -255,3 +257,108 @@ def test_first_chunk_delta_uses_root_value():
     # First chunk increases value by .5; second decreases it by .25.
     torch.testing.assert_close(local_contrasts(torch.tensor(targets), ends, row['spans']),
                                torch.tensor([.75]))
+
+
+def test_train_cli_selects_only_eligible_dev_paths_and_preserves_ties(tmp_path, monkeypatch):
+    from shape_rl import value_reader
+
+    model = LanguageModel()
+    wrapper = SimpleNamespace(model=SimpleNamespace(language_model=model))
+    monkeypatch.setattr(value_reader, 'load_native_model', lambda *args: wrapper)
+    rows = [training_record()]
+    for trajectory, family, prompt in [('a1', 'a', 8), ('a2', 'a', 9),
+                                        ('b1', 'b', 10), ('excluded', 'c', 11)]:
+        rows.append(dict(training_record(), split='dev', family=family,
+                         trajectory=trajectory, prompt_ids=[prompt]))
+    rows[-1]['spans'] = [[1, 2]]
+    rows.append(dict(training_record(), split='test', family='test',
+                     trajectory='test', prompt_ids=[12]))
+    original_loss = value_reader.record_loss
+    original_state = value_reader.trainable_state
+    calls, states = {}, []
+
+    def controlled_loss(reader, encoded, row, *args, **kwargs):
+        assert row['split'] != 'test'
+        loss, metrics = original_loss(reader, encoded, row, *args, **kwargs)
+        if row['split'] == 'dev':
+            trajectory = row['trajectory']
+            epoch = calls.get(trajectory, 0)
+            calls[trajectory] = epoch + 1
+            # The path-weighted optimum is epoch zero; the family-weighted optimum is one.
+            scores = {'a1': [0., .6, .6], 'a2': [0., .6, .6],
+                      'b1': [1., .1, .1], 'excluded': [-1000., 1000., -1000.]}
+            metrics['local_mse'] = scores[trajectory][epoch]
+        return loss, metrics
+
+    def capture_state(reader):
+        state = original_state(reader)
+        states.append(state)
+        return state
+
+    monkeypatch.setattr(value_reader, 'record_loss', controlled_loss)
+    monkeypatch.setattr(value_reader, 'trainable_state', capture_state)
+    checkpoints = []
+    for run in range(2):
+        calls.clear()
+        states.clear()
+        rows[-1]['factual_grade'] = run
+        for node in rows[-1]['boundaries']:
+            node['correct'] = node['draws'] * run
+        manifest = tmp_path / f'manifest{run}.jsonl'
+        manifest.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+        destination = tmp_path / f'run{run}'
+        value_reader.train_main(['--manifest', str(manifest), '--model', str(tmp_path / 'model'),
+                                 '--output', str(destination), '--device', 'cpu',
+                                 '--epochs', '2', '--arms', 'frozen_outcome'])
+        arm = destination / 'frozen_outcome'
+        checkpoint = torch.load(arm / 'reader.pt', weights_only=True)
+        report = json.loads((arm / 'report.json').read_text())
+        assert checkpoint['epoch'] == report['best_epoch'] == 1
+        assert checkpoint['best_dev_local_mse'] == pytest.approx(.35)
+        assert checkpoint['selection'] == report['selection']
+        assert checkpoint['training_families'] == report['training_families'] == ['question']
+        assert report['selection']['eligible_paths'] == [
+            dict(family='a', trajectory='a1'), dict(family='a', trajectory='a2'),
+            dict(family='b', trajectory='b1')]
+        for key, value in checkpoint['state'].items():
+            torch.testing.assert_close(value, states[1][key], rtol=0, atol=0)
+        assert not torch.equal(states[1]['value.weight'], states[2]['value.weight'])
+        checkpoints.append(checkpoint)
+    for key, value in checkpoints[0]['state'].items():
+        torch.testing.assert_close(value, checkpoints[1]['state'][key], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize('score', [float('nan'), float('inf')])
+def test_fit_rejects_nonfinite_eligible_selection_score(tmp_path, monkeypatch, score):
+    from shape_rl import value_reader
+
+    train = training_record()
+    dev = dict(train, family='dev', trajectory='dev', split='dev', prompt_ids=[8])
+    original = value_reader.record_loss
+
+    def invalid_score(reader, encoded, row, *args, **kwargs):
+        loss, metrics = original(reader, encoded, row, *args, **kwargs)
+        if row['split'] == 'dev':
+            metrics['local_mse'] = score
+        return loss, metrics
+
+    monkeypatch.setattr(value_reader, 'record_loss', invalid_score)
+    output = tmp_path / 'invalid'
+    with pytest.raises(ValueError, match='Nonfinite development local MSE at epoch 0: dev, dev'):
+        value_reader.fit_reader(NativeEncoder(LanguageModel()), [train, dev], output,
+                                adapted=False, epochs=0)
+    assert not (output / 'reader.pt').exists()
+
+
+@pytest.mark.parametrize('empty_split', ['dev', 'test'])
+def test_fitting_rejects_a_shared_reporting_family_even_without_paragraph_pairs(tmp_path, empty_split):
+    from shape_rl import value_reader
+
+    train = training_record()
+    dev = dict(train, split='dev', family='held', trajectory='held-a', prompt_ids=[4])
+    test = dict(train, split='test', family='held', trajectory='held-b', prompt_ids=[5])
+    for row in (dev, test):
+        if row['split'] == empty_split:
+            row['spans'] = []
+    with pytest.raises(ValueError, match='unseen-family'):
+        value_reader.fit_reader(None, [train, dev, test], tmp_path / 'fit', adapted=False)

@@ -66,7 +66,7 @@ def prefix_features(normalized_BLD, response_starts_B, response_lengths_B,
     """Match cached response-only blocks, including the cache's float16 storage.
 
     response_starts indexes the first response token in the padded policy input.
-    Apply the policy decoder's FINAL RMS norm to layer-20 outputs before calling.
+    normalized_BLD contains layer-20 outputs after the policy decoder's final RMS norm.
     Endpoint t is input position response_start+t-1 (prompt-last when t=0).
     """
     count, _, width = normalized_BLD.shape

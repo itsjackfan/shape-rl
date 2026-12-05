@@ -1,7 +1,5 @@
 #!/bin/bash
 # Run one Python command chain per argument in parallel. Separate sequential commands within an argument with " ;; ".
-# Set -c and --mem for all chains combined. A program that reads SLURM_CPUS_PER_TASK sees the whole allocation.
-# Set its own worker count per process so concurrent chains fit those cores.
 # Usage: sbatch -c N --mem M -o LOG scripts/tmp_ssl-diag/cpupack.sbatch "a.py ..." "b.py ..."
 #SBATCH --open-mode=append
 #SBATCH -J ssl-diag/cpupack

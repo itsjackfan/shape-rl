@@ -1,7 +1,5 @@
-# With no custom estimator, training uses group-relative advantages.
 estimator: null
 dynamic_sampling: null
-# Reward order must match the trainer's reward weights. Correctness supplies the logged score and the refill criterion.
 rewards:
   correctness: {_target_: shape_rl.rewards.Correctness, model_path: "${model.path}"}
 trl:

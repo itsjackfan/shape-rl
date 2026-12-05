@@ -2,6 +2,7 @@
 import json
 
 import numpy as np
+import pandas as pd
 import pytest
 
 from shape_rl.paragraph_scores import (
@@ -159,3 +160,78 @@ def test_first_chunk_scoring_accepts_root_and_rejects_missing_context(tmp_path):
     path.write_text(''.join(json.dumps(item) + '\n' for item in values))
     with pytest.raises(ValueError, match='nonnegative'):
         predicted_map(path)
+
+
+def test_cli_records_only_contributing_band_members(tmp_path):
+    from shape_rl.paragraph_scores import main
+
+    adjacent = record('a1', 'a')
+    single = dict(record('a2', 'a'), spans=[[1, 2]])
+    separated = record('b1', 'b')
+    separated['boundaries'].append(dict(separated['boundaries'][-1], end=5))
+    separated['spans'] = [[1, 2], [4, 5]]
+    empty = dict(record('empty', 'c'), spans=[], boundaries=[])
+    other = dict(record('other', 'other'), split='dev', prompt_ids=[3])
+    rows = [adjacent, single, separated, empty, other]
+    for row in rows:
+        for site in row['boundaries']:
+            site.update(draws=4, correct=site['correct_a'] + site['correct_b'], seeds=[1, 2, 3, 4],
+                        outcomes=([1] * site['correct_a'] + [0] * (2 - site['correct_a'])
+                                  + [1] * site['correct_b'] + [0] * (2 - site['correct_b'])))
+    manifest = tmp_path / 'manifest.jsonl'
+    manifest.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+    values = {'a1': [0., 1., 1.], 'a2': [1., 0., 1.],
+              'b1': [0., 0., 0., 1.], 'empty': [], 'other': [0., 1., 1.]}
+    predictions = [dict(family=row['family'], trajectory=row['trajectory'], end=site['end'], value=value)
+                   for row in rows for site, value in zip(row['boundaries'], values[row['trajectory']])]
+    prediction_file = tmp_path / 'predictions.jsonl'
+    prediction_file.write_text(''.join(json.dumps(row) + '\n' for row in predictions))
+    output = tmp_path / 'scores'
+    main([str(manifest), str(output), '--split', 'test',
+          '--model', 'reader', str(prediction_file), '--model', 'control', str(prediction_file),
+          '--compare', 'reader', 'control'])
+
+    members = pd.read_parquet(output / 'band_members.parquet')
+    expected = {
+        'a1': {'adjacent', 'pairs', 'pairs_after_group_mask', 'early', 'middle', 'individual_spans'},
+        'a2': {'early', 'individual_spans'},
+        'b1': {'separated', 'pairs', 'pairs_after_group_mask', 'early', 'late', 'individual_spans'},
+    }
+    assert list(members.columns) == ['family', 'trajectory', 'band']
+    assert not members.duplicated().any()
+    assert set(members.trajectory) == set(expected)
+    for trajectory, bands in expected.items():
+        selected = members.loc[members.trajectory == trajectory]
+        assert set(selected.band) == bands
+        assert set(selected.family) == {trajectory[0]}
+    report = json.loads((output / 'results.json').read_text())
+    assert report['rollouts'] == 4
+    assert report['enrolled_families'] == 3
+    for metric, result in report['metrics'].items():
+        band = metric.split('/')[0]
+        assert result['families'] == members.loc[members.band == band].family.nunique()
+    pairs = report['metrics']['pairs/choice_pp']['scores']
+    assert pairs['reader']['mean'] == 0
+    assert pairs['reader minus control'] == dict(mean=0., lo=0., hi=0.)
+
+
+@pytest.mark.parametrize('change,message', [
+    ({'seeds': [1, 2, 3, 3]}, 'seeds must be unique'),
+    ({'seeds': [1, 2, 3]}, 'match grading draw counts'),
+    ({'correct': 2}, 'aggregate counts'),
+    ({'draws': 5}, 'aggregate counts'),
+    ({'draws_a': 1.5}, 'valid grading halves'),
+    ({'correct_b': .5}, 'valid grading halves'),
+    ({'outcomes': [1, 0, 0]}, 'match grading draw counts'),
+    ({'outcomes': [1, 0, 0, .5]}, 'must be binary'),
+    ({'outcomes': [0, 0, 1, 0]}, 'grading half counts'),
+])
+def test_optional_grading_evidence_must_match_halves(change, message):
+    row = record()
+    row['boundaries'][0].update(correct_a=1, correct_b=0, draws=4, correct=1,
+                                seeds=[1, 2, 3, 4], outcomes=[1, 0, 0, 0])
+    predictions = {'reader': {('one', end): .5 for end in (1, 2, 4)}}
+    validate_inputs([row], predictions)
+    row['boundaries'][0].update(change)
+    with pytest.raises(ValueError, match=message):
+        validate_inputs([row], predictions)

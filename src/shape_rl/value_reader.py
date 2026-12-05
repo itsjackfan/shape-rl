@@ -8,6 +8,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import math
 import random
 import time
 from collections import Counter, OrderedDict
@@ -612,6 +613,11 @@ def fit_reader(encoder, records, output, adapted, future_weight=1.0, epochs=4,
     train = [row for row in records if row['split'] == 'train']
     dev = [row for row in records if row['split'] == 'dev']
     assert train and dev
+    selection = dict(split='dev', metric='local_mse',
+                     mean_reduction_order=['paragraph_pair', 'trajectory', 'family'],
+                     eligible_paths=[dict(family=row['family'], trajectory=row['trajectory'])
+                                     for row in dev if len(row['spans']) >= 2])
+    assert selection['eligible_paths'], 'Development set needs within-response paragraph comparisons'
     substitutions = ({} if epoch_substitutions is None
                      else prepare_epoch_substitutions(epoch_substitutions, records, epochs))
     if transitions is not None:
@@ -621,7 +627,7 @@ def fit_reader(encoder, records, output, adapted, future_weight=1.0, epochs=4,
     native_check = reader.check_native(encoder.encode(train[0]))
     parameters = [p for p in reader.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(parameters, lr=lr, weight_decay=0.01)
-    history, best, best_state = [], float('inf'), None
+    history, best, best_state, best_epoch = [], float('inf'), None, None
     weights, support = task_support(train, encoder, live_endpoints_only)
     baseline_support = support
     gradient_report = initial_gradient_report(reader, encoder, train, local_weight, future_weight,
@@ -630,6 +636,7 @@ def fit_reader(encoder, records, output, adapted, future_weight=1.0, epochs=4,
     (output / 'initial_gradients.json').write_text(json.dumps(gradient_report, indent=2) + '\n')
     retained_cache = set(encoder.cache) if substitutions else None
     checkpoint_meta = dict(adapted=adapted, future_weight=future_weight, rank=rank, seed=seed,
+                           training_families=list(dict.fromkeys(row['family'] for row in train)),
                            split_heads=split_heads,
                            live_endpoints_only=live_endpoints_only,
                            block_index=encoder.block_index, batch_size=batch_size, local_weight=local_weight,
@@ -688,6 +695,9 @@ def fit_reader(encoder, records, output, adapted, future_weight=1.0, epochs=4,
         by_family = {}
         for row, metrics in zip(dev, dev_metrics):
             if len(row['spans']) >= 2:
+                if not math.isfinite(metrics['local_mse']):
+                    raise ValueError(f'Nonfinite development local MSE at epoch {epoch}: '
+                                     f"{row['family']}, {row['trajectory']}")
                 by_family.setdefault(row['family'], []).append(metrics['local_mse'])
         assert by_family, 'Development set needs within-response paragraph comparisons'
         score = sum(sum(items) / len(items) for items in by_family.values()) / len(by_family)
@@ -702,14 +712,18 @@ def fit_reader(encoder, records, output, adapted, future_weight=1.0, epochs=4,
         if score < best:
             best = score
             best_state = state
+            best_epoch = epoch
         if transitions is not None:
             torch.save(dict(checkpoint_meta, state=state, epoch=epoch, development_only=True),
                        output / f'reader-epoch{epoch}.pt')
         (output / 'history.json').write_text(json.dumps(history) + '\n')
     reader.load_state_dict(best_state, strict=False)
-    torch.save(dict(checkpoint_meta, state=best_state), output / 'reader.pt')
+    torch.save(dict(checkpoint_meta, state=best_state, epoch=best_epoch,
+                    best_dev_local_mse=best, selection=selection), output / 'reader.pt')
     inference_meter = write_predictions(reader, encoder, records, output / 'predictions.jsonl')
     report = {'native_check': native_check, 'best_dev_local_mse': best,
+              'best_epoch': best_epoch, 'selection': selection,
+              'training_families': checkpoint_meta['training_families'],
               'live_endpoints_only': live_endpoints_only,
               'parameters': sum(p.numel() for p in parameters), 'cache_bytes': encoder.cache_size,
               'reader_inference': inference_meter, 'batch_size': batch_size, 'task_support': baseline_support,

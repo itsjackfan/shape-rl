@@ -1,11 +1,9 @@
 # @package data.train.mixed_solve
-# Keep prompts whose sampled success rate falls strictly between lo and hi. Over-cap answers count as failures.
 _target_: shape_rl.data.by_solve_rate
 rollouts: ${output_root}/cf-data/full
 cap: ${model.max_new_tokens}
 lo: 0.0
 hi: 1.0
-# Multiple passes concatenate independently shuffled copies. Disable trainer shuffling to preserve their order.
 passes: 1
 seed: ${seed}
 sources:

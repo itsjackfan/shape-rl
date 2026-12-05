@@ -17,3 +17,21 @@ def test_two_paragraph_objectives_recover_a_signed_difference(arm):
     measured = np.diff(rates[~train_rows, :2])[:, 0] - np.diff(rates[~train_rows, 2:])[:, 0]
     np.testing.assert_equal(np.sign(fitted), np.sign(measured))
     assert health['finite']
+
+
+def test_heldout_features_and_grades_cannot_change_training_basis():
+    rng = np.random.default_rng(11)
+    x = rng.normal(size=(5, 4, 3))
+    rates = rng.uniform(size=(5, 4))
+    future = rng.normal(size=(5, 4, 4, 3))
+    mask = np.array([True, False, True, True, False])
+    widths = np.full((5, 2), .5)
+    original, anchor, basis = prepare(x, rates, widths, future, mask)
+    for values in (x, rates, future):
+        values[~mask] += 100
+    changed, new_anchor, new_basis = prepare(x, rates, widths, future, mask)
+    for key in original:
+        np.testing.assert_array_equal(original[key][mask], changed[key][mask])
+    for old, new in ((anchor, new_anchor), (basis, new_basis)):
+        for key in old:
+            np.testing.assert_array_equal(old[key], new[key])

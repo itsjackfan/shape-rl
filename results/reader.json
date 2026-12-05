@@ -472,6 +472,8 @@
     "paragraph-origin-2026-12-03/refined-eval/results.json": "d3a06afaa0c29ebac690133664698aa8e0f21d6bb8c7209c9d086d1482f669f1",
     "native-paragraph-path-coverage-20261204/split-head/evaluation/scores/results.json": "ada78c1197b349db9a3f0bf674c9a521c1b23648e16e65170dd6bff078969e7d",
     "native-paragraph-path-coverage-20261204/evaluation/scores/results.json": "da64aa1b90f74ae5fdafeebe40e2ae7372145e33d0118497848e6135370107f4",
+    "native-paragraph-path-coverage-20261204/reader/fit/adapted_joint/report.json": "cc68da2d170e0b196b8e758dfd558e6fe82fab80bd7d66ceb6dabd387a8809f2",
+    "native-paragraph-path-coverage-20261204/reader/fit/adapted_outcome/report.json": "acec781c3b7c32c74f61a49122d3bc100a1e015f1898aef027fec5b122fcec3e",
     "sign/policy/bellman-divergence/replication/assessment/results.json": "21822ce3a31d65495ad179c4dedc68ea97c8ba3adce48eb4e0eafd949e850d87",
     "sign/policy/dense-divergence/assessment/study-results.json": "c9500572230af6e178c07f63a760ef1adbabc48b931f2db50bca94af7552805f",
     "sign/policy/dense-divergence/assessment/cost-results.json": "3ec984d1dd635e88d776dd4a453e1ee703e4643254a9536c4c60bcfa5b47176b",

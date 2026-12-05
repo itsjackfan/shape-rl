@@ -1,4 +1,4 @@
-"""Submit Slurm jobs to the configured queue with the earliest predicted start. Run from the synced worktree.
+"""Submit Slurm jobs to the configured queue with the earliest predicted start.
 Outside pilot mode, --queues overrides SHAPE_RL_QUEUES. With neither set, test the default partition/account pairs
 with each listed GPU type (at least 80 GB). --rtx adds the RTX partition to that default search.
 --gpus 0 requests a CPU-only job. --shards N submits N jobs with distinct shard indices and a common num_shards.

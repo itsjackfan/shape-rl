@@ -122,10 +122,7 @@ def by_solve_rate(
     sources: dict, rollouts: str, cap: int,
     lo: float = 0.0, hi: float = 1.0, passes: int = 1, seed: int = 0
 ):
-    """Keep prompts with lo < success rate < hi in the saved prompt shards. Divide the number of correct tries
-    within cap by all sampled tries, counting the stop token toward cap. Truncated and over-cap tries count as
-    failures. A source prompt needs matching samples. For multiple passes, copy and shuffle the retained set
-    with seed + pass index. Use one epoch without trainer shuffling to preserve this order across restarts."""
+    """Select by capped solve rate. The denominator includes every sampled attempt."""
     import glob
 
     import datasets
