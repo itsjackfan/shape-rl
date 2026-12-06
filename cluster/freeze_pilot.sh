@@ -45,8 +45,11 @@ original = {str(path.relative_to(source)): digest(path) for path in files}
 def git(*args):
     return subprocess.check_output(['git', *args], cwd=source, universal_newlines=True).strip()
 
-branch = git('symbolic-ref', '--short', 'HEAD').replace('/', '-')
-commit = git('rev-parse', 'HEAD')
+if (source / '.git').exists():
+    branch = git('symbolic-ref', '--short', 'HEAD').replace('/', '-')
+    commit = git('rev-parse', 'HEAD')
+else:
+    branch, commit = (source / '.gitinfo').read_text().split()
 destination.parent.mkdir(parents=True, exist_ok=True)
 staging = Path(tempfile.mkdtemp(prefix=destination.name + ".", dir=destination.parent))
 digests = {}

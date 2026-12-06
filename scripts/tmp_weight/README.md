@@ -26,7 +26,7 @@ Changing reward encoding alone leaves normalized GRPO advantages almost unchange
 
 Stop modes: `early` applies 0.6 to an explicit stop without an answer; `answer` applies 1.2 to any detected answer, including an incorrect one; `both` enables both rules. A length-capped response without an answer gets neither factor.
 
-Seeds 2 and 3 each use 16 updates, 16 questions per update, eight original responses per question, and a 16384-token cap. The eight extra continuations are separate from those eight original responses. Submission requests two H200s on `kempner_requeue` under `kempner_ydu_lab`. The default three-hour limit is configurable with `--time`; it is not a completion estimate for this more expensive method.
+Seeds 2 and 3 each use 16 updates, 16 questions per update, eight original responses per question, and a 16384-token cap. The eight extra continuations are separate from those eight original responses. Submission requests two RTX PRO 6000 Blackwell Server Edition GPUs on `kempner_rtx` under `kempner_ydu_lab`. Immediate scheduling is not guaranteed. The default three-hour limit is configurable with `--time`; it is not a completion estimate for this more expensive method.
 
 Without `--baseline-config`, optimizer and data settings come from this checkout's `configs/train.yaml`: these are not a verified reproduction of the archived +2.77 run. An optional archived config preserves its data settings and optimizer settings, including any existing data-access or reader-exclusion requirements.
 

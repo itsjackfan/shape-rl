@@ -19,7 +19,7 @@ def main():
                         help='Experiment log or registry with a human-written weight/neg-init entry')
     parser.add_argument('--output-root', type=Path, required=True)
     parser.add_argument('--time', default='03:00:00')
-    parser.add_argument('--queues', default='kempner_requeue:kempner_ydu_lab:nvidia_h200')
+    parser.add_argument('--queues', default='kempner_rtx:kempner_ydu_lab:nvidia_rtx_pro_6000_blackwell_server_edition')
     parser.add_argument('--submit', action='store_true')
     args = parser.parse_args()
     if args.baseline_config:
