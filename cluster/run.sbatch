@@ -23,10 +23,11 @@ from shape_rl import data, paths
 mode, entry, *arguments = sys.argv[1:]
 parser = argparse.ArgumentParser(add_help=False)
 parser.add_argument("--sbatch", default="")
+parser.add_argument("--config-name", default=None)
 options, remaining = parser.parse_known_args(arguments)
 overrides = [arg for arg in remaining if "=" in arg and not arg.startswith("--")]
 with initialize_config_dir(config_dir=str(paths.ROOT / "configs"), version_base=None):
-    cfg = compose(entry, overrides=overrides)
+    cfg = compose(options.config_name or entry, overrides=overrides)
 launcher = runpy.run_path(str(paths.ROOT / "cluster/launch.py"))
 launcher["check_frozen"](required=data.is_pilot(cfg))
 root = launcher["pilot_storage"](cfg, options.sbatch)

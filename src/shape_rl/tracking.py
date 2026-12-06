@@ -10,6 +10,8 @@ import wandb
 from omegaconf import OmegaConf
 from transformers import TrainerCallback
 
+from shape_rl.paths import run_name
+
 FIXED = {"learning_rate": "optim/lr", "grad_norm": "optim/grad_norm", "epoch": "progress/epoch",
          "num_tokens": "progress/num_tokens", "flops": "progress/flops"}
 SCORE = ("loss", "reward", "reward_std", "mean_score")
@@ -46,7 +48,7 @@ class WandbLogger(TrainerCallback):
     def __init__(self, cfg, run_dir, job="train"):
         id_file = run_dir / ("wandb_id" if job == "train" else "wandb_id_eval")
         run_id = id_file.read_text() if id_file.exists() else None
-        name = f"{cfg.exp}/{cfg.ablation}" + ("" if job == "train" else "/eval")
+        name = run_name(cfg) + ("" if job == "train" else "/eval")
         self.run = wandb.init(project=cfg.wandb.project, entity=cfg.wandb.entity, mode=cfg.wandb.mode, group=cfg.exp,
                               job_type=job, name=name, id=run_id, resume="allow", dir=str(run_dir),
                               config=OmegaConf.to_container(cfg, resolve=True))

@@ -1,0 +1,79 @@
+# @package _global_
+exp: weight
+ablation: neg-init
+code: null
+output_root: /n/netscratch/ydu_lab/Lab/jfan425/shape-rl/outputs
+log_path: /n/holylabs/ydu_lab/Lab/jfan425/shape-rl/weight/experiments.tsv
+seed: 3
+wandb:
+  project: cs2823r-shape-rl
+  entity: null
+  mode: online
+model:
+  path: Qwen/Qwen3.5-4B
+  chat_template_kwargs:
+    enable_thinking: false
+  max_new_tokens: 16384
+  trl: {}
+objective:
+  estimator:
+    _target_: shape_rl.chunk_weight.SampledChunkWeight
+    draws: 8
+    branch_seed: 71
+    reward_mode: signed
+    rule: exp
+    stop_mode: early
+    early_factor: 0.6
+    answer_factor: 1.2
+  dynamic_sampling: null
+  rewards:
+    correctness:
+      _target_: shape_rl.rewards.FirstBoxCorrectness
+      model_path: Qwen/Qwen3.5-4B
+  trl:
+    beta: 0.0
+    loss_type: grpo
+    scale_rewards: group
+    mask_truncated_completions: false
+data:
+  train:
+    gsm8k:
+      _target_: shape_rl.data.gsm8k
+      split: train
+    math:
+      _target_: shape_rl.data.math
+      split: train
+max_prompt_len: 1024
+budget:
+  max_flops: null
+  save_every_flops: null
+diag:
+  repr_every: 0
+  optim_every: 0
+  samples_every: 0
+  adv_every: 0
+train:
+  learning_rate: 1.0e-06
+  lr_scheduler_type: constant
+  num_train_epochs: 1
+  max_steps: 16
+  per_device_train_batch_size: 2
+  gradient_accumulation_steps: 32
+  num_generations: 8
+  max_completion_length: 16384
+  chat_template_kwargs:
+    enable_thinking: false
+  temperature: 1.0
+  bf16: true
+  gradient_checkpointing: true
+  logging_steps: 1
+  save_steps: 100
+  use_vllm: true
+  vllm_mode: colocate
+  vllm_max_model_length: 17408
+  vllm_tensor_parallel_size: 1
+  vllm_enable_sleep_mode: false
+  num_iterations: 1
+  steps_per_generation: 32
+variant: sampled8-signed-exp-early-s3
+frozen_required: true

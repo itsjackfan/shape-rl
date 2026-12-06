@@ -335,7 +335,9 @@ def is_sampled_credit(cfg):
 
 
 def is_hidden_credit(cfg):
-    return OmegaConf.select(cfg, "objective.estimator._target_") == "shape_rl.hidden_credit.HiddenStep"
+    return OmegaConf.select(cfg, "objective.estimator._target_") in (
+        "shape_rl.hidden_credit.HiddenStep", "shape_rl.chunk_weight.ChunkWeight",
+    )
 
 
 def is_pilot(cfg):
@@ -365,6 +367,9 @@ def pilot_reader(cfg):
     if list(cfg.data.get("train", {})) != ["answer_diverse"]:
         raise ValueError("step credit requires reader-disjoint prompts")
     source = cfg.data.train.answer_diverse
+    if OmegaConf.select(cfg, "objective.estimator._target_") == "shape_rl.chunk_weight.ChunkWeight":
+        if Path(source.reader_checkpoint).resolve() != Path(cfg.objective.estimator.checkpoint).resolve():
+            raise ValueError("chunk reader and exclusion list name different checkpoints")
     if (
         not (is_sampled_credit(cfg) or is_hidden_credit(cfg))
         and Path(source.reader_checkpoint).resolve() != Path(cfg.objective.estimator.checkpoint).resolve()

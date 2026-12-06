@@ -83,7 +83,7 @@ def run(cfg):
         print(f"[train] {ckpt} already reached budget.max_flops; nothing to train", flush=True)
         return None
 
-    args = GRPOConfig(output_dir=str(out), run_name=f"{cfg.exp}/{cfg.ablation}", report_to="none", seed=cfg.seed, **grpo_kwargs(cfg))
+    args = GRPOConfig(output_dir=str(out), run_name=paths.run_name(cfg), report_to="none", seed=cfg.seed, **grpo_kwargs(cfg))
     budget = OmegaConf.to_container(cfg.budget, resolve=True)
     diag = OmegaConf.to_container(cfg.diag, resolve=True) if cfg.get("diag") else None
     estimator = instantiate(cfg.objective.estimator)

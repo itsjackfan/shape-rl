@@ -117,6 +117,7 @@ def best_queue(gpus, rtx, time="2-00:00:00", qs=None, extra=()):
 def main(argv):
     parser = argparse.ArgumentParser()
     parser.add_argument("entry", choices=["train", "eval", "rollout"])
+    parser.add_argument("--config-name", default=None)
     parser.add_argument("--gpus", type=int, default=1)
     parser.add_argument("--rtx", action="store_true", help="also allow kempner_rtx (keep to a minimum)")
     parser.add_argument("--time", default="2-00:00:00")
@@ -127,9 +128,9 @@ def main(argv):
     args, overrides = parser.parse_known_args(argv)
 
     with initialize_config_dir(config_dir=str(ROOT / "configs"), version_base=None):
-        cfg = compose(args.entry, overrides=overrides)
+        cfg = compose(args.config_name or args.entry, overrides=overrides)
     pilot = data.is_pilot(cfg)
-    check_frozen(required=pilot)
+    check_frozen(required=pilot or cfg.get("frozen_required", False))
     if pilot:
         root = pilot_storage(cfg, args.sbatch)
         if args.rtx or (args.queues and parse_queues(args.queues) != [PILOT_QUEUE]):
@@ -146,6 +147,8 @@ def main(argv):
     logs.mkdir(parents=True, exist_ok=True)
     qs = parse_queues(args.queues) if args.queues else None
     exports = ["--export=ALL,SHAPE_RL_PILOT=1"] if pilot else []
+    run_name = paths.run_name(cfg)
+    log_name = run_name.removeprefix(cfg.exp + "/").replace("/", "-")
     submit_options = shlex.split(args.sbatch)
     probe_options = [opt for opt in submit_options if opt != "--wait"]
 
@@ -153,11 +156,12 @@ def main(argv):
         partition, account, gpu = best_queue(args.gpus, args.rtx, args.time, qs, probe_options)
         subprocess.run(
             [
-                "sbatch", f"--job-name={cfg.exp}/{cfg.ablation}",
-                f"--output={logs}/{cfg.ablation}-{args.entry}-%j.out",
+                "sbatch", f"--job-name={run_name}",
+                f"--output={logs}/{log_name}-{args.entry}-%j.out",
                 f"--partition={partition}", f"--account={account}", *gres(gpu, args.gpus),
                 f"--time={args.time}", *submit_options, *exports,
-                str(ROOT / "cluster/run.sbatch"), args.entry, *overrides, *extra
+                str(ROOT / "cluster/run.sbatch"), args.entry,
+                *([f"--config-name={args.config_name}"] if args.config_name else []), *overrides, *extra
             ],
             cwd=ROOT, check=True
         )

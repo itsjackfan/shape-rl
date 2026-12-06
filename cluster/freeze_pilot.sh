@@ -29,6 +29,7 @@ def source_files():
             if path.is_file():
                 files.append(path)
     files += [source / name for name in ('pyproject.toml', 'uv.lock', 'experiments.tsv')]
+    files += list((source / 'scripts/tmp_weight').glob('*.py'))
     files += [source / 'scripts/tmp_ssl-diag' / name for name in (
         'reader_training_list.py', 'pilot_overlap.py', 'old_set_duplicates.py',
     )]

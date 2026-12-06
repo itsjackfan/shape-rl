@@ -4,6 +4,7 @@ import csv
 from datetime import datetime
 import hashlib
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -49,8 +50,12 @@ OmegaConf.register_new_resolver("git_branch", exp_name, replace=True)
 OmegaConf.register_new_resolver("add", lambda *x: sum(x), replace=True)
 
 
+def run_name(cfg) -> str:
+    return "/".join(part for part in (cfg.exp, cfg.ablation, cfg.get("variant")) if part)
+
+
 def run_dir(cfg) -> Path:
-    return Path(cfg.output_root) / cfg.exp / cfg.ablation
+    return Path(cfg.output_root) / run_name(cfg)
 
 
 def job_dir(path) -> Path:
@@ -85,7 +90,8 @@ def check_logged(log_path, exp: str, ablation: str):
 
     sections = ("\n" + text).split("\n## ")
     section = next((s for s in sections if s.split()[:1] == [exp]), "")
-    if not any(line.startswith("- ") and f" {ablation}:" in line for line in section.splitlines()):
+    tag = re.compile(r"(?:`" + re.escape(ablation) + r"`(?=\s|:|$)| " + re.escape(ablation) + r":)")
+    if not any(line.startswith("- ") and tag.search(line) for line in section.splitlines()):
         raise RuntimeError(
             f"Log this ablation first: add `- YYYY-MM-DD HH:MM EST — {ablation}: <what it tests>` under `## {exp}` in {log_path}."
         )

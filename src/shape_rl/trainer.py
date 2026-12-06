@@ -472,7 +472,8 @@ class ShapeTrainer(GRPOTrainer):
             obs.update(completion_mask=out["completion_mask"] * out["tool_mask"], plain=out["advantages"],
                        boxes=[row["first_box"] for row in inputs],
                        rank=p, world=self.accelerator.num_processes, flop_model=self.flop_model,
-                       smoke=self.diag.get("reader_smoke", False))
+                       smoke=self.diag.get("reader_smoke", False),
+                       first_box_grader=self.first_box, completion_lengths=self._gen_lengths_n)
         if self.sampled_credit:
             obs.update(generation=self.vllm_generation, step=self.state.global_step, training_seed=self.args.seed,
                        first_box_grader=self.first_box, completion_lengths=self._gen_lengths_n,
