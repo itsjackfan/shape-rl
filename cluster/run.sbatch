@@ -56,6 +56,10 @@ export TORCHINDUCTOR_CACHE_DIR=/scratch/$SLURM_JOB_ID/inductor
 mkdir -p "$TMPDIR" "$TRITON_CACHE_DIR" "$TORCHINDUCTOR_CACHE_DIR"
 N=${SLURM_GPUS_ON_NODE:-0}
 entry=$1; shift
+config_name=()
+if [ "${1:-}" != "${1#--config-name=}" ]; then
+  config_name=("$1"); shift
+fi
 pilot=${SHAPE_RL_PILOT:-0}
 for override in "$@"; do
   case "$override" in
@@ -95,8 +99,9 @@ PY
 fi
 # Jobs share the environment. Synchronizing dependencies during a run could change another job's packages.
 if [ "$entry" = train ]; then
+  port=$((29500 + SLURM_JOB_ID % 10000))
   uv run "${uv_opts[@]}" accelerate launch --config_file cluster/zero3.yaml --num_processes "$N" \
-    -m shape_rl.train train.use_vllm=true "$@"
+    --main_process_port "$port" -m shape_rl.train "${config_name[@]}" train.use_vllm=true "$@"
 elif [ "$entry" = eval ]; then
   uv run "${uv_opts[@]}" python -m shape_rl.evaluate eval.backend=vllm \
     "eval.backend_args='tensor_parallel_size=$N,gpu_memory_utilization=0.85'" "$@"

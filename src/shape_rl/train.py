@@ -3,6 +3,7 @@
 Usage: python -m shape_rl.train ablation=NAME [Hydra overrides]"""
 
 import json
+from datetime import timedelta
 from pathlib import Path
 
 import hydra
@@ -54,7 +55,8 @@ class ClockCheckpoint(TrainerCallback):
 
 def run(cfg):
     paths.guard(cfg)
-    out, state = paths.run_dir(cfg), PartialState()
+    # The first PartialState fixes the process-group timeout; later trainer settings cannot change it.
+    out, state = paths.run_dir(cfg), PartialState(timeout=timedelta(seconds=cfg.train.get("ddp_timeout", 1800)))
     if cfg.get("diag") and cfg.diag.get("reader_smoke"):
         import credit
         import shape_rl

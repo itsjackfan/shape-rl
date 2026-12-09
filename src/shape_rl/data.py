@@ -415,3 +415,13 @@ def policy_reader_identity(cfg, reader, config_path, checkpoint, *, training=Fal
         if saved.objective.estimator[key] != estimator[key]:
             raise ValueError(f"policy estimator {key} differs from saved settings")
     return identity
+
+
+def parquet(path):
+    """Prompts converted by scripts/tmp_weight/download_datasets.py: messages, answer and suite columns."""
+    import datasets
+    import pandas as pd
+
+    df = pd.read_parquet(path)
+    return datasets.Dataset.from_list([dict(prompt=[dict(m) for m in row.messages], answer=row.answer, suite=row.suite)
+                                       for row in df.itertuples()])

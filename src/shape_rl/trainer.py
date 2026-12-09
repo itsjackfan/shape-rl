@@ -477,7 +477,7 @@ class ShapeTrainer(GRPOTrainer):
         if self.sampled_credit:
             obs.update(generation=self.vllm_generation, step=self.state.global_step, training_seed=self.args.seed,
                        first_box_grader=self.first_box, completion_lengths=self._gen_lengths_n,
-                       output_dir=self.args.output_dir, prompt_keys=[row["prompt_id"] for row in inputs],
+                       output_dir=self.args.output_dir, prompt_keys=[row.get("prompt_id") for row in inputs],
                        answers=[row["answer"] for row in inputs],
                        try_weights=out["importance_sampling_ratio"].reshape(n))
         if self.diag.get("samples_every"):

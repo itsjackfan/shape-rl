@@ -33,17 +33,33 @@ def main():
     configs.mkdir(exist_ok=True)
     commands = []
     modes = [('binary', 'exp'), ('signed', 'exp'), ('signed', 'signed_exp'), ('signed', 'direct')]
-    for seed, stop, (reward, rule) in itertools.product((2, 3), ('early', 'answer', 'both'), modes):
-        name = f'neg-init-sampled8-{reward}-{rule}-{stop}-s{seed}'
+    arms = [(seed, f'sampled8-{reward}-{rule}-{stop}', dict(
+                _target_='shape_rl.chunk_weight.SampledChunkWeight', draws=8, branch_seed=71, reward_mode=reward,
+                rule=rule, stop_mode=stop, early_factor=0.6, answer_factor=1.2))
+            for seed, stop, (reward, rule) in itertools.product((2, 3), ('early', 'answer', 'both'), modes)]
+    arms += [(seed, 'grpo', None) for seed in (2, 3)]
+    arms += [(seed, 'sampled8-binary-additive1-early', dict(
+                _target_='shape_rl.chunk_weight.SampledChunkWeight', draws=8, branch_seed=71, reward_mode='binary',
+                rule='additive', scale=1.0, stop_mode='early', early_factor=0.6, answer_factor=1.2))
+             for seed in (2, 3)]
+    data_root = '/n/netscratch/ydu_lab/Lab/jfan425/shape-rl/outputs/weight/data'
+    sampled = dict(_target_='shape_rl.chunk_weight.SampledChunkWeight', draws=8, branch_seed=71, reward_mode='binary',
+                   rule='exp', stop_mode='both', early_factor=0.6, answer_factor=1.2)
+    arms += [(2, f'data-{dataset}-{arm}', estimator, dataset)
+             for dataset in ('aime', 'supergpqa', 'prm800k') for arm, estimator in (('grpo', None), ('sampled8', sampled))]
+    arms += [(2, f'data-aime-sampled8-additive{k}-early', dict(
+                _target_='shape_rl.chunk_weight.SampledChunkWeight', draws=8, branch_seed=71, reward_mode='binary',
+                rule='additive', scale=float(k), stop_mode='early', early_factor=0.6, answer_factor=1.2), 'aime')
+             for k in (1, 2)]
+    for seed, variant, estimator, *dataset in arms:
+        name = f'neg-init-{variant}-s{seed}'
         cfg = OmegaConf.create(OmegaConf.to_container(base, resolve=False))
         cfg.exp, cfg.ablation, cfg.seed, cfg.code = 'weight', 'neg-init', seed, None
         cfg.variant = name.removeprefix('neg-init-')
         cfg.output_root, cfg.log_path = str(args.output_root.resolve()), str(args.log_path.resolve())
         cfg.frozen_required = True
         cfg.objective = OmegaConf.create(dict(
-            estimator=dict(_target_='shape_rl.chunk_weight.SampledChunkWeight',
-                           draws=8, branch_seed=71, reward_mode=reward,
-                           rule=rule, stop_mode=stop, early_factor=0.6, answer_factor=1.2),
+            estimator=estimator,
             dynamic_sampling=None,
             rewards=dict(correctness=dict(_target_='shape_rl.rewards.FirstBoxCorrectness',
                                           model_path=cfg.model.path)),
@@ -56,6 +72,12 @@ def main():
                               vllm_enable_sleep_mode=False, num_iterations=1))
         cfg.train.gradient_accumulation_steps = paths.accumulation(16, 8, cfg.train.per_device_train_batch_size, 2)
         cfg.train.steps_per_generation = cfg.train.gradient_accumulation_steps
+        cfg.train.ddp_timeout = 14400
+        cfg.train.save_steps = 8
+        cfg.train.save_only_model = True
+        if dataset:
+            cfg.data.train = dict(parquet=dict(_target_='shape_rl.data.parquet', path=f'{data_root}/{dataset[0]}.parquet'))
+            cfg.diag.samples_every = 1
         cfg.budget = dict(max_flops=None, save_every_flops=None)
         if 'data_seed' in cfg.train:
             cfg.train.data_seed = seed

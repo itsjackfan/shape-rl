@@ -3,7 +3,7 @@ exp: weight
 ablation: neg-init
 code: null
 output_root: /n/netscratch/ydu_lab/Lab/jfan425/shape-rl/outputs
-log_path: /n/holylabs/ydu_lab/Lab/jfan425/shape-rl/weight/experiments.tsv
+log_path: /n/holylabs/ydu_lab/Lab/jfan425/shape-rl/weight/EXPERIMENT_LOG.md
 seed: 3
 wandb:
   project: cs2823r-shape-rl
@@ -67,7 +67,7 @@ train:
   bf16: true
   gradient_checkpointing: true
   logging_steps: 1
-  save_steps: 100
+  save_steps: 8
   use_vllm: true
   vllm_mode: colocate
   vllm_max_model_length: 17408
@@ -75,5 +75,7 @@ train:
   vllm_enable_sleep_mode: false
   num_iterations: 1
   steps_per_generation: 32
+  ddp_timeout: 14400
+  save_only_model: true
 variant: sampled8-binary-exp-both-s3
 frozen_required: true

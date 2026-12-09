@@ -5,6 +5,8 @@ T: response tokens.
 """
 from functools import wraps
 from itertools import pairwise
+import json
+from pathlib import Path
 import time
 
 import torch
@@ -29,11 +31,11 @@ def reader_costs(forward):
 class ChunkWeight(AdvantageEstimator):
     needs_rollouts = True
 
-    def __init__(self, checkpoint, reward_mode, rule, stop_mode, early_factor=0.6, answer_factor=1.2):
+    def __init__(self, checkpoint, reward_mode, rule, stop_mode, early_factor=0.6, answer_factor=1.2, scale=1.0):
         super().__init__()
         self.checkpoint = checkpoint
         self.reward_mode, self.rule, self.stop_mode = reward_mode, rule, stop_mode
-        self.early_factor, self.answer_factor = early_factor, answer_factor
+        self.early_factor, self.answer_factor, self.scale = early_factor, answer_factor, scale
         self.reader = None
 
     @reader_costs
@@ -42,6 +44,7 @@ class ChunkWeight(AdvantageEstimator):
         sparse_N = 2 * rewards_N - 1 if self.reward_mode == 'signed' else rewards_N
         advantage_N = group_relative(sparse_N, G)[local]
         weights_NT = torch.ones_like(obs['completion_mask'], dtype=advantage_N.dtype)
+        shift_NT = torch.zeros_like(weights_NT)
         grader = obs['first_box_grader']
         rows = []
         for row, (start, _, answer) in enumerate(obs['boxes']):
@@ -50,12 +53,15 @@ class ChunkWeight(AdvantageEstimator):
             content = ids[:start] if answer is not None else ids[:-1] if ids[-1] in grader.stops else ids
             ends = [0, *(mark.end for mark in stretch_boundaries(content, grader.tokenizer))]
             rows.append((ids, content, ends, answer))
-        values_by_row = self.values(obs, local, rows, advantage_N, rewards_N[local])
+        values_by_row = self.values(obs, local, rows, advantage_N, rewards_N, G)
         for row, (ids, content, ends, answer) in enumerate(rows):
             values = values_by_row[row]
             if values:
                 for begin, end in pairwise(ends):
                     credit = values[end] - values[begin]
+                    if self.rule == 'additive':
+                        shift_NT[row, begin:end] = self.scale * credit
+                        continue
                     weight = credit if self.rule == 'direct' else credit.exp()
                     if self.rule in ('direct', 'signed_exp'):
                         weight = weight * sparse_N[local][row]
@@ -65,9 +71,9 @@ class ChunkWeight(AdvantageEstimator):
                 weights_NT[row] *= self.early_factor
             if self.stop_mode in ('answer', 'both') and answer is not None:
                 weights_NT[row] *= self.answer_factor
-        return advantage_N[:, None] * weights_NT * obs['completion_mask']
+        return (advantage_N[:, None] + shift_NT) * weights_NT * obs['completion_mask']
 
-    def values(self, obs, local, rows, advantage_N, rewards_N):
+    def values(self, obs, local, rows, advantage_N, rewards_N, G):
         if self.reader is None:
             self.reader = FrozenChunkReader(self.checkpoint, obs['plain'].device)
         result = []
@@ -89,24 +95,68 @@ class SampledChunkWeight(ChunkWeight):
         super().__init__(None, reward_mode, rule, stop_mode, early_factor, answer_factor)
         self.draws, self.branch_seed = draws, branch_seed
 
-    def values(self, obs, local, rows, advantage_N, rewards_N):
-        from shape_rl.branches import sample_point_values
+    def values(self, obs, local, rows, advantage_N, rewards_N, G):
+        """Share continuation sampling evenly across ranks. The empty prefix takes the group mean reward."""
+        from accelerate.utils import gather_object
+        from vllm import SamplingParams
+        from shape_rl.branches import point_seed
 
-        generation = obs['generation']
-        cap = generation.generation_kwargs.get('max_tokens', generation.max_completion_length)
-        counts = [{end: self.draws for end in ends if end < cap}
-                  if len(ends) > 1 and advantage_N[row] != 0 else {}
-                  for row, (_, _, ends, _) in enumerate(rows)]
-        outcomes, costs, self.flops = sample_point_values(obs, local.start, counts, self.branch_seed)
-        values = [{end: obs['plain'].new_tensor(scores).mean() for end, scores in row.items()}
-                  for row in outcomes]
+        generation, grader = obs['generation'], obs['first_box_grader']
+        decoding = dict(repetition_penalty=generation.repetition_penalty, temperature=generation.temperature,
+                        top_p=generation.top_p, top_k=generation.top_k, min_p=generation.min_p or 0.)
+        decoding.update(generation.generation_kwargs)
+        cap = decoding.pop('max_tokens', generation.max_completion_length)
+        requests = []
+        for row, (_, content, ends, _) in enumerate(rows):
+            if len(ends) > 1 and advantage_N[row] != 0:
+                prompt = obs['prompt_ids'][row][obs['prompt_mask'][row].bool()].tolist()
+                requests += [(local.start + row, end, prompt + content[:end], obs['answers'][row])
+                             for end in ends if 0 < end < cap]
+        # Deal requests round-robin from the longest remaining budget so both engines decode similar token counts.
+        everything = sorted(gather_object(requests), key=lambda request: (request[1], request[0]))
+        mine = everything[obs['rank']::obs['world']]
+        params = [SamplingParams(**decoding, n=self.draws, max_tokens=cap - end, logprobs=None, detokenize=False,
+                                 seed=point_seed(self.branch_seed, obs['training_seed'], obs['step'], row, end))
+                  for row, end, _, _ in mine]
+        started = time.perf_counter()
+        outputs = generation.llm.generate([dict(prompt_token_ids=ids) for _, _, ids, _ in mine],
+                                          sampling_params=params, use_tqdm=False) if mine else []
+        seconds = time.perf_counter() - started
+        results, lengths, generated = [], [], 0
+        for (row, end, ids, answer), output in zip(mine, outputs, strict=True):
+            suffixes = [draw.token_ids for draw in sorted(output.outputs, key=lambda draw: draw.index)]
+            prefix = ids[len(ids) - end:]
+            scores = grader.grade_ids([prefix + list(suffix) for suffix in suffixes], [answer] * self.draws)
+            results.append((row, end, sum(scores) / self.draws))
+            generated += sum(map(len, suffixes))
+            lengths.extend(len(ids) + len(suffix) for suffix in suffixes)
+        self.flops = obs['flop_model'].forward(torch.tensor(lengths, dtype=torch.float64))
+
+        baseline_N = rewards_N.view(-1, G).mean(1).repeat_interleave(G)
+        values = [{} for _ in rows]
         for row, (_, _, ends, _) in enumerate(rows):
-            if counts[row] and ends[-1] == cap:
-                values[row][cap] = rewards_N[row]
-        totals = self.gather(obs['plain'].new_tensor([costs], dtype=torch.float64))
-        self.metrics = dict(zip(('branch_points', 'branch_draws', 'branch_tokens',
-                                 'branch_prefix_tokens'), totals[:, :4].sum(0).tolist()))
+            if len(ends) > 1 and advantage_N[row] != 0:
+                values[row][0] = baseline_N[local.start + row]
+                if ends[-1] == cap:
+                    values[row][cap] = rewards_N[local.start + row]
+        for row, end, value in gather_object(results):
+            if local.start <= row < local.stop:
+                values[row - local.start][end] = obs['plain'].new_tensor(value)
+        folder = Path(obs['output_dir']) / 'credits'
+        folder.mkdir(exist_ok=True)
+        with (folder / f"step_{obs['step'] + 1:05d}_rank_{obs['rank']}.jsonl").open('w') as stream:
+            for row, (_, _, ends, answer) in enumerate(rows):
+                if values[row]:
+                    stream.write(json.dumps(dict(global_row=local.start + row, reward=float(rewards_N[local.start + row]),
+                                                 ends=ends, boxed=answer is not None,
+                                                 values={str(end): float(v) for end, v in values[row].items()})) + '\n')
+        costs = obs['plain'].new_tensor([[len(mine), len(lengths), generated, sum(lengths) - generated, seconds]],
+                                        dtype=torch.float64)
+        totals = self.gather(costs)
+        self.metrics = dict(zip(('branch_points', 'branch_draws', 'branch_tokens', 'branch_prefix_tokens'),
+                                totals[:, :4].sum(0).tolist()))
         self.metrics['branch_decode_seconds'] = float(totals[:, 4].max())
+        self.metrics['branch_decode_skew_seconds'] = float(totals[:, 4].max() - totals[:, 4].min())
         return values
 
 

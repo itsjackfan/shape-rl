@@ -94,4 +94,4 @@ POSSIBLE INPUTS:
     NOTES: readout head as above in importance scoring
 
 
-- 2026-12-04 11:26 `neg-init`:  massive ablation sweep across 4 options --> -1/1 vs. 0/1 reward, downweight early stops/upweight responses with a detected final answer/both, importance score coefficient is exponential vs. multiply exponential by sparse reward (-1/1 ONLY) vs. direct multiplication with sparse reward (-1/1 ONLY); NO complex scaling / formulas for now, just pure rollouts / weight chunks in the rollouts based on the chunk importance score
+- 2026-12-04 11:26 `neg-init`:  massive ablation sweep across 4 options --> -1/1 vs. 0/1 reward, downweight early stops/upweight responses with a detected final answer/both, importance score coefficient from continuations is exponential vs. multiply exponential by sparse reward (-1/1 ONLY) vs. direct multiplication with sparse reward (-1/1 ONLY); NO complex scaling / formulas for now, just pure rollouts / weight chunks in the rollouts based on the chunk importance score
