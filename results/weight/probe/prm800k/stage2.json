@@ -1,0 +1,9 @@
+{
+ "mixed_questions": 38,
+ "chunks": 314,
+ "chunks_per_response": 4.131578947368421,
+ "mean_abs_credit": 0.17953821656050956,
+ "share_abs_credit_over_0_25": 0.3343949044585987,
+ "share_abs_credit_over_0_5": 0.14012738853503184,
+ "share_zero": 0.4585987261146497
+}

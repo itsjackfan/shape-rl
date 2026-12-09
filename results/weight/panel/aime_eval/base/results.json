@@ -1,0 +1,7 @@
+{
+ "pretrained": null,
+ "panel": "/n/netscratch/ydu_lab/Lab/jfan425/shape-rl/outputs/weight/panel/aime_heldout.json",
+ "questions": 300,
+ "draws": 4,
+ "first_answer_success": 0.745
+}
