@@ -73,4 +73,7 @@ class WandbLogger(TrainerCallback):
         self.log(m)
 
     def finish(self):
-        self.run.finish()
+        try:
+            self.run.finish()
+        except FileNotFoundError:  # The job-scoped W&B directory can vanish before the exit footer runs.
+            pass
