@@ -46,7 +46,8 @@ def main():
     sampled = dict(_target_='shape_rl.chunk_weight.SampledChunkWeight', draws=8, branch_seed=71, reward_mode='binary',
                    rule='exp', stop_mode='both', early_factor=0.6, answer_factor=1.2)
     arms += [(2, f'data-{dataset}-{arm}', estimator, dataset)
-             for dataset in ('aime', 'supergpqa', 'prm800k') for arm, estimator in (('grpo', None), ('sampled8', sampled))]
+             for dataset in ('aime', 'supergpqa', 'prm800k', 'supergpqa_text')
+             for arm, estimator in (('grpo', None), ('sampled8', sampled))]
     arms += [(2, f'data-aime-sampled8-additive{k}-early', dict(
                 _target_='shape_rl.chunk_weight.SampledChunkWeight', draws=8, branch_seed=71, reward_mode='binary',
                 rule='additive', scale=float(k), stop_mode='early', early_factor=0.6, answer_factor=1.2), 'aime')

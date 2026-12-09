@@ -19,6 +19,8 @@ from shape_rl.data import MATH_PROMPT, prompt_id
 LETTERS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'
 MC_PROMPT = ("{q}\n\nOptions:\n{options}\nPlease reason step by step, and put the letter of your final answer "
              "within \\boxed{{}}.")
+TEXT_PROMPT = ("{q}\n\nOptions:\n{options}\nPlease reason step by step, and put the full text of your final answer "
+               "(not its letter) within \\boxed{{}}.")
 
 
 def chat(text):
@@ -34,17 +36,18 @@ def rows(source, suite, items):
     return pd.DataFrame(out).drop_duplicates('prompt_id')
 
 
-def supergpqa(token):
+def supergpqa(token, text=False):
     path = hf_hub_download('m-a-p/SuperGPQA', 'SuperGPQA-all.jsonl', repo_type='dataset', token=token)
     items = []
     for line in Path(path).read_text().splitlines():
         row = json.loads(line)
         options = row['options'] if isinstance(row['options'], list) else ast.literal_eval(row['options'])
         listed = '\n'.join(f'{LETTERS[i]}. {option}' for i, option in enumerate(options))
-        items.append((MC_PROMPT.format(q=row['question'], options=listed), row['answer_letter'],
+        prompt = (TEXT_PROMPT if text else MC_PROMPT).format(q=row['question'], options=listed)
+        items.append((prompt, row['answer'] if text else row['answer_letter'],
                       dict(discipline=row['discipline'], field=row['field'], difficulty=row['difficulty'],
                            is_calculation=row['is_calculation'])))
-    return rows('supergpqa', 'mcq', items)
+    return rows('supergpqa_text' if text else 'supergpqa', 'text' if text else 'mcq', items)
 
 
 def hle(token):
@@ -92,7 +95,11 @@ def main():
     output = Path(sys.argv[1])
     token = sys.argv[sys.argv.index('--hf-token') + 1] if '--hf-token' in sys.argv else None
     output.mkdir(parents=True, exist_ok=True)
-    for name, build in (('aime', aime), ('supergpqa', supergpqa), ('prm800k', prm800k), ('hle', hle)):
+    builders = (('aime', aime), ('supergpqa', supergpqa), ('supergpqa_text', lambda t: supergpqa(t, text=True)),
+                ('prm800k', prm800k), ('hle', hle))
+    for name, build in builders:
+        if (output / f'{name}.parquet').exists():
+            continue
         try:
             df = build(token)
         except Exception as error:

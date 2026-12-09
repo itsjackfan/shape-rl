@@ -109,12 +109,28 @@ def first_answer(tok, ids, stops):
     return token_end(start + 1) - 1, token_end(end), argument
 
 
+def _text(answer: str) -> str:
+    text = re.sub(r"\\(?:text|mathrm|textbf)\{([^}]*)\}", r"\1", str(answer)).lower()
+    text = re.sub(r"[^a-z0-9 ]+", " ", text)
+    return " ".join(word for word in text.split() if word not in ("the", "a", "an"))
+
+
+def text_matches(gold, argument) -> bool:
+    """Worded answers: normalized equality, or near-equality for minor copying slips."""
+    from difflib import SequenceMatcher
+
+    gold_text, pred_text = _text(gold), _text(argument)
+    if len(gold_text) < 4 or not re.search(r"[a-z]", gold_text):
+        return False
+    return gold_text == pred_text or SequenceMatcher(None, gold_text, pred_text).ratio() >= 0.9
+
+
 def answer_matches(gold, argument):
     """Treat a parsing or verification exception as an incorrect answer."""
     try:
-        return _match(str(gold), argument)
+        return _match(str(gold), argument) or text_matches(gold, argument)
     except Exception:
-        return False
+        return text_matches(gold, argument)
 
 
 def first_grade(gold, argument):

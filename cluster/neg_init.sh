@@ -19,7 +19,7 @@ log = Path(sys.argv[1])
 assert log.is_absolute(), 'Supply an absolute path to the human-written log'
 paths.check_logged(log, 'weight', 'neg-init')
 configs = sorted(Path('configs/weight_runs').glob('neg-init-*.yaml'))
-assert len(configs) == 36
+assert len(configs) == 38
 outputs = []
 for file in configs:
     cfg = OmegaConf.load(file)
@@ -30,7 +30,7 @@ for file in configs:
         continue
     outputs.append(output)
 assert len(set(outputs)) == len(outputs)
-print(f'Parent log entry checked; {len(outputs)} runs to launch, {36 - len(outputs)} already complete.')
+print(f'Parent log entry checked; {len(outputs)} runs to launch, {38 - len(outputs)} already complete.')
 PY
 snapshot=/n/netscratch/ydu_lab/Lab/jfan425/shape-rl/snapshots/neg-init-$(date +%Y%m%d-%H%M%S)
 bash cluster/freeze_pilot.sh "$snapshot"
