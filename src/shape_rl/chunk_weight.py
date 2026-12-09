@@ -91,8 +91,8 @@ class SampledChunkWeight(ChunkWeight):
     samples_policy = True
 
     def __init__(self, reward_mode, rule, stop_mode, draws=8, branch_seed=71,
-                 early_factor=0.6, answer_factor=1.2):
-        super().__init__(None, reward_mode, rule, stop_mode, early_factor, answer_factor)
+                 early_factor=0.6, answer_factor=1.2, scale=1.0):
+        super().__init__(None, reward_mode, rule, stop_mode, early_factor, answer_factor, scale)
         self.draws, self.branch_seed = draws, branch_seed
 
     def values(self, obs, local, rows, advantage_N, rewards_N, G):
