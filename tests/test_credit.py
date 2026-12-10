@@ -11,7 +11,8 @@ def rollout(letter, continuations):
 
 
 def estimator(**kwargs):
-    return Estimator([1., 0., 0.], 1., [1., 0., 0.], [1., 1.], 100., .05, list(np.ones(51) / 51), **kwargs)
+    return Estimator(reference_map=[1., 0., 0.], reference_scale=1., own_map=[1., 0., 0.], own_scales=[1., 1.], mean_tokens=100.,
+                     mean_abs_read=.05, prior=list(np.ones(len(LEVELS)) / len(LEVELS)), **kwargs)
 
 
 def test_kernel_rows_are_distributions_with_the_right_mean():

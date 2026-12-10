@@ -41,21 +41,21 @@ class ValueChain:
         spread = (1 - pi) * self.narrow @ beta + pi * self.broad @ beta
         return spread[lower] * (1 - f) + spread[lower + 1] * f
 
-    def backward(self, evidence, reads, jumps):
+    def backward(self, evidence, shifts, pi):
         """Backward messages beta_0..beta_J, normalized."""
         beta = np.ones((len(evidence), len(LEVELS)))
         for j in range(len(evidence) - 2, -1, -1):
-            b = self.backward_step(evidence[j + 1] * beta[j + 1], reads[j], jumps[j])
+            b = self.backward_step(evidence[j + 1] * beta[j + 1], shifts[j], pi[j])
             beta[j] = b / b.sum()
         return beta
 
-    def posterior(self, evidence, reads, jumps, prior):
+    def posterior(self, evidence, shifts, pi, prior):
         """Posterior over levels at every chunk end. evidence has one row per chunk end (the question first)."""
         alpha = np.empty((len(evidence), len(LEVELS)))
         a = prior * evidence[0]
         alpha[0] = a / a.sum()
         for j in range(1, len(evidence)):
-            a = self.forward_step(alpha[j - 1], reads[j - 1], jumps[j - 1]) * evidence[j]
+            a = self.forward_step(alpha[j - 1], shifts[j - 1], pi[j - 1]) * evidence[j]
             alpha[j] = a / a.sum()
-        gamma = alpha * self.backward(evidence, reads, jumps)
+        gamma = alpha * self.backward(evidence, shifts, pi)
         return gamma / gamma.sum(1, keepdims=True)

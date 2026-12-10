@@ -34,7 +34,10 @@ python -m shaperl.reader train --model Qwen/Qwen3.5-4B --data data --fold 1 --se
 python -m shaperl.reader read --model Qwen/Qwen3.5-4B --data data --lora readers/*.pt --output data/forecasts.pt
 
 # share of the true credit on held-out fields (Table 1)
-python -m shaperl.evaluate --data data --forecasts data/forecasts.pt --continuations 8 --budget 7
+python -m shaperl.evaluate --data data --forecasts data/forecasts.pt --continuations 8 --budget 7.7
+
+# the estimator with adaptive sampling, fitted on the training fields, for use in GRPO
+python -m shaperl.fit --data data --forecasts data/forecasts.pt --budget 7.7 --output estimator.json
 ```
 
 Training and test questions come from disjoint SuperGPQA fields. The first 32 continuations of every chunk end are
@@ -46,10 +49,13 @@ available to the estimators; the last 32 only measure the true credit. The share
 ```python
 from shaperl.credit import Estimator, token_advantages
 
-estimator = Estimator.load('estimator.json')        # python -m shaperl.fit ... --output estimator.json
-credits, counts = estimator(rollouts, forecasts)     # one array of chunk credits per rollout
+estimator = Estimator.load('estimator.json')
+credits, counts = estimator(rollouts, forecasts)
 advantages = token_advantages(advantage, rollouts[0], credits[0])
 ```
 
-A rollout is a dict with `question`, `rollout`, `prompt_ids`, `tokens`, `ends` (token offsets of the paragraph ends), `options`, `answer`, `letter` (its own boxed answer), `group` (the boxed answers of its GRPO group) and `continuations`
-(the boxed answers of the continuations sampled at each paragraph end, or empty strings).
+`credits` holds one array of chunk credits per rollout, and `counts` the continuations each paragraph end used.
+`forecasts` maps `f"{question}/{rollout}"` to the reader's option probabilities at every chunk end
+(`python -m shaperl.reader read`). A rollout is a dict with `question`, `rollout`, `prompt_ids`, `tokens`, `ends` (token
+offsets of the paragraph ends), `options`, `answer`, `letter` (its own boxed answer), `group` (the boxed answers of its
+GRPO group) and `continuations` (the boxed answers of the continuations sampled at each paragraph end, or empty strings).

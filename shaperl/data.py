@@ -1,6 +1,9 @@
+"""SuperGPQA prompts, answer extraction, and paragraph chunks of a response."""
 import hashlib
 import json
 import re
+from bisect import bisect_left
+from itertools import accumulate
 from pathlib import Path
 
 LETTERS = 'ABCDEFGHIJ'
@@ -18,23 +21,23 @@ def write_jsonl(path, rows):
         f.writelines(json.dumps(row) + '\n' for row in rows)
 
 
-def split_of(field, test_share):
-    h = int(hashlib.sha256(field.encode()).hexdigest()[:8], 16) / 2**32
-    return 'test' if h < test_share else 'train'
+def bucket(text):
+    """A fixed pseudo-random number in [0, 1) for a string."""
+    return int(hashlib.sha256(text.encode()).hexdigest()[:8], 16) / 2**32
 
 
-def supergpqa(tokenizer, test_share=1 / 3):
+def supergpqa(tokenizer, test_share=1 / 3, min_options=4):
     """SuperGPQA questions without calculation; whole fields are held out for testing."""
     from datasets import load_dataset
     rows = []
     for r in load_dataset('m-a-p/SuperGPQA', split='train'):
-        if r['is_calculation'] or not 4 <= len(r['options']) <= len(LETTERS):
+        if r['is_calculation'] or not min_options <= len(r['options']) <= len(LETTERS):
             continue
         options = '\n'.join(f'{LETTERS[i]}. {o}' for i, o in enumerate(r['options']))
         messages = [dict(role='user', content=r['question'] + '\n\n' + options + INSTRUCTION)]
         prompt = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True, enable_thinking=False)
-        rows.append(dict(id=r['uuid'], field=r['field'], split=split_of(r['field'], test_share), prompt=prompt,
-                         options=len(r['options']), answer=r['answer_letter']))
+        split = 'test' if bucket(r['field']) < test_share else 'train'
+        rows.append(dict(id=r['uuid'], field=r['field'], split=split, prompt=prompt, options=len(r['options']), answer=r['answer_letter']))
     return rows
 
 
@@ -60,12 +63,11 @@ def boxed_letter(text):
 def paragraph_breaks(pieces, min_tokens=24):
     """Token offsets after each paragraph break before the first boxed answer, or None when nothing is boxed.
     pieces are the decoded tokens of a response."""
-    text = ''
-    for i, piece in enumerate(pieces):
-        text += piece
-        if '\\boxed' in text[-40:]:
-            return [k + 1 for k, p in enumerate(pieces[:i]) if '\n\n' in p and k + 1 >= min_tokens]
-    return None
+    text = ''.join(pieces)
+    if '\\boxed' not in text:
+        return None
+    boxed = bisect_left(list(accumulate(map(len, pieces))), text.index('\\boxed') + len('\\boxed'))
+    return [k + 1 for k, p in enumerate(pieces[:boxed]) if '\n\n' in p and k + 1 >= min_tokens]
 
 
 def chunk_ends(pieces, max_chunks=8, min_tokens=24):

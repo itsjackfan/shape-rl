@@ -7,17 +7,28 @@ import argparse
 import numpy as np
 import torch
 
-from shaperl.credit import key, reward
+from shaperl.credit import endpoints, key, reward
 from shaperl.data import read_jsonl
-from shaperl.fit import chunk_questions, cost, dense_share, fit, scale, share
+from shaperl.fit import fit
+from shaperl.metrics import chunk_questions, cost, dense_share, scale, share
 
 
 def grpo(records):
     """GRPO's advantage spread over the chunks of a rollout in proportion to their tokens."""
     out = []
     for r in records:
-        size = np.diff([0] + r['ends'] + [len(r['tokens'])])
+        size = np.diff(endpoints(r))
         out.append((reward(r) - np.mean([g == r['answer'] for g in r['group']])) * size / size.sum())
+    return np.concatenate(out)
+
+
+def sampled(records, k):
+    """Credit from k continuations alone, the group at the question, and the reward at the end."""
+    out = []
+    for r in records:
+        letters = [r['group']] + [c[:k] for c in r['continuations']]
+        value = [np.mean([c == r['answer'] for c in x]) if x else 0. for x in letters] + [reward(r)]
+        out.append(np.diff(value))
     return np.concatenate(out)
 
 
@@ -47,8 +58,7 @@ def main(args):
     estimator = fit(train, forecasts)
     add_prediction('Reader, no filter', np.concatenate([estimator.credit_read(r, forecasts[key(r)]) for r in test]))
     add_prediction('Reader + filter', np.concatenate(estimator(test, forecasts)[0]))
-    sampled = lambda rs: np.concatenate([np.diff(sampled_values(r, k)) for r in rs])
-    add_prediction(f'Sampling alone ({k} per chunk end)', scale(sampled(train), train) * sampled(test),
+    add_prediction(f'Sampling alone ({k} per chunk end)', scale(sampled(train, k), train) * sampled(test, k),
                    cost(test, [[k] * len(r['ends']) for r in test]))
     for name, options in (('Filter, no reader, sampling', dict(continuations=k, use_reader=False)),
                           ('Reader + filter, sampling', dict(continuations=k)),
@@ -62,12 +72,6 @@ def main(args):
     print(f'{"estimate":40s} {"cost":>6s} {"share":>7s}   95% interval')
     for name, (spent, value, low, high) in rows.items():
         print(f'{name:40s} {spent:6.2f} {value:7.3f}   [{low:.3f}, {high:.3f}]')
-
-
-def sampled_values(record, k):
-    """Value at every chunk end from k continuations alone, the group at the question and the reward at the end."""
-    letters = [record['group']] + [c[:k] for c in record['continuations']]
-    return np.array([np.mean([c == record['answer'] for c in x]) if x else 0. for x in letters] + [reward(record)])
 
 
 if __name__ == '__main__':

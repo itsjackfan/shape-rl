@@ -1,4 +1,4 @@
-"""Chunk credit from cue-reader forecasts, the group's rewards and optional continuations at chunk ends."""
+"""Chunk credit from cue-reader forecasts, the group's rewards, and optional continuations at chunk ends."""
 import json
 from collections import defaultdict
 from dataclasses import asdict, dataclass
@@ -8,40 +8,35 @@ import numpy as np
 from shaperl.data import LETTERS
 from shaperl.hmm import LEVELS, ValueChain, outcomes
 
-REWARD_WEIGHT = 50
-
-
-def logit(p):
-    p = np.clip(p, 1e-4, 1 - 1e-4)
-    return np.log(p / (1 - p))
-
-
-def sigmoid(x):
-    return 1 / (1 + np.exp(-x))
-
-
-def value_features(p, prefix_tokens):
-    return np.stack([logit(p), np.log1p(prefix_tokens), np.ones(len(p))], 1)
-
-
-def value_read(weights, record, probs, letter):
-    """v_j = g(p_j[letter]) at every chunk end."""
-    tokens = len(record['prompt_ids']) + endpoints(record)
-    return sigmoid(value_features(np.asarray(probs)[:, LETTERS.index(letter)], tokens) @ np.asarray(weights))
-
 
 def endpoints(record):
     """Token offsets of the chunk ends of a rollout: the question alone, every paragraph end, the whole response."""
     return np.array([0] + record['ends'] + [len(record['tokens'])])
 
 
-def reference(record):
-    """An answer the group's rewards reveal as correct, if any rollout of the group is rewarded."""
-    return record['answer'] if record['answer'] in record['group'] else None
+def key(record):
+    return f"{record['question']}/{record['rollout']}"
 
 
 def reward(record):
     return float(record['letter'] == record['answer'])
+
+
+def reference(record):
+    """The correct answer if the group's rewards reveal it, that is, if any rollout of the group is rewarded."""
+    return record['answer'] if record['answer'] in record['group'] else None
+
+
+def value_features(p, prefix_tokens):
+    p = np.clip(p, 1e-4, 1 - 1e-4)
+    return np.stack([np.log(p / (1 - p)), np.log1p(prefix_tokens), np.ones(len(p))], 1)
+
+
+def value_read(weights, record, probs, letter):
+    """v_j = g(p_j[letter]) at every chunk end."""
+    tokens = len(record['prompt_ids']) + endpoints(record)
+    x = value_features(np.asarray(probs)[:, LETTERS.index(letter)], tokens) @ np.asarray(weights)
+    return 1 / (1 + np.exp(-x))
 
 
 @dataclass
@@ -56,12 +51,13 @@ class Estimator:
     jump: float = .4
     shrink: float = 1.
     use_reader: bool = True
-    pilot: int = 0
-    threshold: float | None = None
-    length_line: list | None = None
-    cap: int = 32
+    reward_weight: float = 50.
     narrow: float = 100.
     broad: float = 1.
+    pilot: int = 0
+    cap: int = 32
+    threshold: float | None = None
+    length_line: list | None = None
 
     def save(self, path):
         with open(path, 'w') as f:
@@ -79,7 +75,8 @@ class Estimator:
         if answer is not None:
             return self.reference_scale * np.diff(value_read(self.reference_map, record, probs, answer))
         if record['letter'] in LETTERS[:record['options']]:
-            return self.own_scales[0 if reward(record) else 1] * np.diff(value_read(self.own_map, record, probs, record['letter']))
+            own_scale = self.own_scales[0 if reward(record) else 1]
+            return own_scale * np.diff(value_read(self.own_map, record, probs, record['letter']))
         return np.zeros(len(record['ends']) + 1)
 
     def transitions(self, record, read):
@@ -92,20 +89,11 @@ class Estimator:
     def evidence(self, record, counts):
         """Outcome likelihood at every chunk end: the group at the question, the first counts[j] continuations at
         paragraph end j, and the rollout's own reward at the end."""
-        rows = [outcomes(sum(g == record['answer'] for g in record['group']), len(record['group']))]
-        for letters, n in zip(record['continuations'], counts):
-            rows.append(outcomes(sum(g == record['answer'] for g in letters[:n]), n))
-        rows.append(outcomes(REWARD_WEIGHT * reward(record), REWARD_WEIGHT))
+        correct = lambda letters: sum(c == record['answer'] for c in letters)
+        rows = [outcomes(correct(record['group']), len(record['group']))]
+        rows += [outcomes(correct(letters[:n]), n) for letters, n in zip(record['continuations'], counts)]
+        rows.append(outcomes(self.reward_weight * reward(record), self.reward_weight))
         return np.stack(rows)
-
-    def chain(self):
-        return ValueChain(self.narrow, self.broad)
-
-    def length_weight(self, record):
-        """Mean continuation length over the expected length of a continuation from each paragraph end."""
-        start, slope, mean = self.length_line
-        remaining = len(record['tokens']) - np.array(record['ends'])
-        return mean / np.maximum(start + slope * remaining, mean / 10)
 
     def allocate(self, record, read):
         """Continuations per paragraph end: the pilot, then each further one whose expected cut of the posterior variance
@@ -113,39 +101,41 @@ class Estimator:
         counts = np.full(len(record['ends']), self.pilot)
         if self.threshold is None:
             return counts
-        prior = np.array(self.prior)
-        g = self.chain().posterior(self.evidence(record, counts), *self.transitions(record, read), prior / prior.sum())[1:-1]
+        chain = ValueChain(self.narrow, self.broad)
+        g = chain.posterior(self.evidence(record, counts), *self.transitions(record, read), np.asarray(self.prior))[1:-1]
         mean = g @ LEVELS
-        var = g @ LEVELS**2 - mean**2
-        noise = np.maximum(mean * (1 - mean) - var, 1e-6)
-        var, noise, k = var[:, None], noise[:, None], np.arange(1, self.cap + 1)
-        cut = var**2 * noise / ((noise + (k - 1) * var) * (noise + k * var)) * self.length_weight(record)[:, None]
-        return np.minimum(counts + (cut > self.threshold).sum(1), self.cap)
+        var = (g @ LEVELS**2 - mean**2)[:, None]
+        noise = np.maximum(mean * (1 - mean) - var[:, 0], 1e-6)[:, None]
+        k = np.arange(1, self.cap + 1)
+        cut = var**2 * noise / ((noise + (k - 1) * var) * (noise + k * var))
+        start, slope, mean_length = self.length_line
+        length = np.maximum(start + slope * (len(record['tokens']) - np.array(record['ends'])), 1.)
+        return np.minimum(counts + (cut * (mean_length / length)[:, None] > self.threshold).sum(1), self.cap)
 
     def __call__(self, records, forecasts, counts=None):
-        """Credit of every chunk of each rollout. Rollouts of one question share what their continuations say about the
-        value at the question."""
-        chain, prior = self.chain(), np.array(self.prior) / np.sum(self.prior)
+        """Credit of every chunk of each rollout, and the continuations it used. Rollouts of one question share what
+        their continuations say about the value at the question."""
+        chain = ValueChain(self.narrow, self.broad)
         reads = [self.credit_read(r, forecasts[key(r)]) for r in records]
         counts = counts or [self.allocate(r, read) for r, read in zip(records, reads)]
         inputs = [(self.evidence(r, n), *self.transitions(r, read)) for r, read, n in zip(records, reads, counts)]
-        messages = []
-        for evidence, shifts, jumps in inputs:
-            without_reward = np.vstack([evidence[:-1], np.ones(len(LEVELS))])
-            messages.append(chain.backward(without_reward, shifts, jumps)[0])
+        messages = [question_message(chain, *x) for x in inputs]
         siblings = defaultdict(list)
         for i, r in enumerate(records):
             siblings[r['question']].append(i)
         credits = []
-        for i, (r, (evidence, shifts, jumps)) in enumerate(zip(records, inputs)):
-            pooled = prior * np.prod([messages[b] for b in siblings[r['question']] if b != i] or [1.], 0)
-            value = chain.posterior(evidence, shifts, jumps, pooled / pooled.sum()) @ LEVELS
+        for i, r in enumerate(records):
+            pooled = [messages[s] for s in siblings[r['question']] if s != i]
+            prior = np.asarray(self.prior) * np.prod(pooled or [1.], 0)
+            value = chain.posterior(*inputs[i], prior) @ LEVELS
             credits.append(self.shrink * np.diff(value))
         return credits, counts
 
 
-def key(record):
-    return f"{record['question']}/{record['rollout']}"
+def question_message(chain, evidence, shifts, pi):
+    """What the continuations of a rollout say about the value at the question; its own reward is left out."""
+    without_reward = np.vstack([evidence[:-1], np.ones(len(LEVELS))])
+    return chain.backward(without_reward, shifts, pi)[0]
 
 
 def token_advantages(advantage, record, credit):

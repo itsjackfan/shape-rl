@@ -5,83 +5,35 @@ cue forecasts the answer the policy will finally give.
     python -m shaperl.reader read --model Qwen/Qwen3.5-4B --data data --lora readers/*.pt --output data/forecasts.pt
 """
 import argparse
-import hashlib
-import math
 import random
 from collections import defaultdict
+from itertools import islice
 
 import torch
-from torch import nn
 
 from shaperl.credit import endpoints, key
-from shaperl.data import LETTERS, boxed_letter, paragraph_breaks, read_jsonl
+from shaperl.data import LETTERS, boxed_letter, bucket, paragraph_breaks, read_jsonl
+from shaperl.lora import LoRA, average
 
 CUE = '\\boxed{'
-ADAPTED = ('q_proj', 'k_proj', 'v_proj', 'o_proj', 'in_proj_qkv', 'in_proj_z', 'out_proj', 'gate_proj', 'up_proj', 'down_proj')
 
 
 def fold_of(question, folds):
-    return int(hashlib.sha256(question.encode()).hexdigest()[:8], 16) % folds
-
-
-class LoRALinear(nn.Module):
-    def __init__(self, base, rank, alpha):
-        super().__init__()
-        self.base, self.rank, self.alpha = base, rank, alpha
-        self.A = nn.Parameter(torch.empty(rank, base.in_features, device=base.weight.device))
-        self.B = nn.Parameter(torch.zeros(base.out_features, rank, device=base.weight.device))
-        nn.init.kaiming_uniform_(self.A, a=math.sqrt(5))
-
-    def forward(self, x):
-        return self.base(x) + (x @ self.A.T.to(x.dtype)) @ self.B.T.to(x.dtype) * (self.alpha / self.rank)
-
-    def __getattr__(self, name):
-        try:
-            return super().__getattr__(name)
-        except AttributeError:
-            return getattr(super().__getattr__('base'), name)
-
-
-def add_lora(decoder, rank, alpha):
-    adapters = {}
-    for path, module in list(decoder.named_modules()):
-        for name, child in list(module.named_children()):
-            if name in ADAPTED and isinstance(child, nn.Linear):
-                adapters[f'{path}.{name}'] = LoRALinear(child, rank, alpha)
-                setattr(module, name, adapters[f'{path}.{name}'])
-    return adapters
-
-
-def average(states):
-    """One LoRA whose update is the mean of the given updates (ranks are stacked)."""
-    n = len(states)
-    weights = {name: (torch.cat([s['weights'][name][0] for s in states]), torch.cat([s['weights'][name][1] for s in states], 1) / n)
-               for name in states[0]['weights']}
-    return dict(rank=n * states[0]['rank'], alpha=n * states[0]['alpha'], weights=weights)
+    return int(bucket(question) * folds)
 
 
 class CueReader:
-    def __init__(self, model, rank=16, alpha=32., lora=None):
+    def __init__(self, model, rank=16, alpha=32., state=None):
         import transformers
         self.tokenizer = transformers.AutoTokenizer.from_pretrained(model)
         architecture = getattr(transformers, transformers.AutoConfig.from_pretrained(model).architectures[0])
         self.model = architecture.from_pretrained(model, dtype=torch.bfloat16).cuda().eval()
         self.model.requires_grad_(False)
         self.decoder, self.head = self.model.get_decoder(), self.model.get_output_embeddings()
-        self.rank, self.alpha = (lora['rank'], lora['alpha']) if lora else (rank, alpha)
-        self.adapters = add_lora(self.decoder, self.rank, self.alpha)
-        for name, (a, b) in (lora['weights'] if lora else {}).items():
-            self.adapters[name].A.data.copy_(a)
-            self.adapters[name].B.data.copy_(b)
+        self.lora = LoRA.restore(self.decoder, state) if state else LoRA(self.decoder, rank, alpha)
         self.cue = self.tokenizer.encode(CUE, add_special_tokens=False)
-        self.letters = torch.tensor([self.tokenizer.encode(c, add_special_tokens=False)[0] for c in LETTERS]).cuda()
+        self.letters = torch.tensor([self.tokenizer.encode(c, add_special_tokens=False)[0] for c in LETTERS], device='cuda')
         self.special = set(self.tokenizer.all_special_ids)
-
-    def parameters(self):
-        return [p for m in self.adapters.values() for p in (m.A, m.B)]
-
-    def state(self):
-        return dict(rank=self.rank, alpha=self.alpha, weights={n: (m.A.data.cpu(), m.B.data.cpu()) for n, m in self.adapters.items()})
 
     def letter_logits(self, prefixes):
         """Logits of the option letters after each prefix with the cue appended."""
@@ -90,20 +42,27 @@ class CueReader:
         for i, p in enumerate(prefixes):
             ids[i, :lengths[i]] = torch.tensor(p + self.cue)
         hidden = self.decoder(input_ids=ids, use_cache=False).last_hidden_state
-        last = hidden[torch.arange(len(prefixes)), torch.tensor(lengths) - 1]
+        last = hidden[torch.arange(len(prefixes), device='cuda'), torch.tensor(lengths, device='cuda') - 1]
         return self.head(last).float()[:, self.letters]
 
     @torch.inference_mode()
     def forecast(self, prefixes, options, batch_tokens=48000):
+        """Probabilities of each prefix's options, in batches of about batch_tokens padded tokens."""
         order = sorted(range(len(prefixes)), key=lambda i: -len(prefixes[i]))
         out, start = [None] * len(prefixes), 0
         while start < len(order):
             batch = order[start:start + max(1, batch_tokens // (len(prefixes[order[start]]) + len(self.cue)))]
-            for i, logits in zip(batch, self.letter_logits([prefixes[i] for i in batch])):
-                probs = torch.softmax(logits[:options[i]].double(), -1)
-                out[i] = probs.cpu().numpy()
+            logits = self.letter_logits([prefixes[i] for i in batch]).double().cpu()
+            for i, row in zip(batch, logits):
+                out[i] = row[:options[i]].softmax(-1).numpy()
             start += len(batch)
         return out
+
+    def parameters(self):
+        return self.lora.parameters()
+
+    def state(self):
+        return self.lora.state()
 
     def endpoint_prefixes(self, record):
         response = [t for t in record['tokens'] if t not in self.special]
@@ -150,10 +109,10 @@ def train(args):
     params = reader.parameters()
     optimizer = torch.optim.AdamW(params, lr=args.lr, weight_decay=0.)
     stream = examples(records, rollouts, reader.tokenizer, random.Random(args.seed))
-    for step, batch in enumerate(batches(stream, args.step_tokens, args.max_prefix_tokens), 1):
+    for step, batch in enumerate(islice(batches(stream, args.step_tokens, args.max_prefix_tokens), args.steps), 1):
         logits = reader.letter_logits([p for p, _ in batch])
-        targets = [t.cuda() for _, t in batch]
-        loss = -sum((t * torch.log_softmax(logits[i, :len(t)], -1)).sum() for i, t in enumerate(targets)) / len(batch)
+        losses = [-(t.cuda() * torch.log_softmax(row[:len(t)], -1)).sum() for row, (_, t) in zip(logits, batch)]
+        loss = torch.stack(losses).mean()
         loss.backward()
         for group in optimizer.param_groups:
             group['lr'] = args.lr * min(1., step / args.warmup)
@@ -162,8 +121,6 @@ def train(args):
         optimizer.zero_grad(set_to_none=True)
         if step % 50 == 0:
             print(f'step {step}  loss {loss.item():.4f}', flush=True)
-        if step == args.steps:
-            break
     torch.save(dict(reader.state(), fold=args.fold, folds=args.folds), args.output)
 
 
@@ -181,7 +138,7 @@ def read(args):
         assigned[fold_of(r['question'], states[0]['folds']) if cross_fit else None].append(r)
     forecasts = {}
     for fold, group in assigned.items():
-        reader = CueReader(args.model, lora=average(states if fold is None else by_fold[fold]))
+        reader = CueReader(args.model, state=average(states if fold is None else by_fold[fold]))
         prefixes = [p for r in group for p in reader.endpoint_prefixes(r)]
         probs = iter(reader.forecast(prefixes, [r['options'] for r in group for _ in endpoints(r)]))
         for r in group:
