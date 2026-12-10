@@ -1,0 +1,20 @@
+[project]
+name = "shaperl"
+version = "0.1.0"
+description = "Stepwise credit for GRPO from the policy's hidden states"
+requires-python = ">=3.11"
+dependencies = ["numpy", "torch", "transformers>=5", "datasets"]
+
+[project.optional-dependencies]
+sample = ["vllm"]
+test = ["pytest"]
+
+[tool.setuptools]
+packages = ["shaperl"]
+
+[tool.ruff]
+line-length = 140
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM"]
+ignore = ["E731", "B905"]
